@@ -12,7 +12,7 @@ import numpy as np
 
 from .ball import BallDetector
 from .court import NET_Y, QUADRANTS, Court
-from .events import FramePlayers, build_rallies, classify_hits, clean_ball, detect_events, score_quality
+from .events import FramePlayers, build_rallies, classify_hits, clean_ball, detect_events, refine_smashes, score_quality
 from .players import Det, PoseRunner, floor_color, identify_target, torso_hist
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -390,7 +390,8 @@ def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, devi
     for i, h in enumerate(hits):
         h.id = i
     classify_hits(hits, bounces, ball, players, court, fps, H, {p["key"]: p["hand"] for p in pl})
-    score_quality(hits, rallies)
+    refine_smashes(hits, rallies, ball, court, fps, W)
+    score_quality(hits, rallies, players, fps)
 
     progress("Сборка отчёта", 0.97, None)
     result = _assemble(meta, settings, pl, court, players, ball, hits, bounces, rallies, fps)
@@ -451,7 +452,7 @@ def _assemble(meta, settings, pl, court, players, ball, hits, bounces, rallies, 
             "id": h.id, "frame": h.frame, "t": round(h.frame / fps, 2), "player": h.role, "team": h.team,
             "pos": [_r(h.det.pos[0]), _r(h.det.pos[1])], "zone": inf.get("zone"), "type": inf.get("type", "other"),
             "side": inf.get("side"), "after_wall": inf.get("after_wall", False), "is_return": inf.get("is_return", False),
-            "bounce": inf.get("bounce"), "direction": inf.get("direction"), "depth_m": inf.get("depth_m"),
+            "bounce": inf.get("bounce"), "landing": inf.get("landing"), "direction": inf.get("direction"), "depth_m": inf.get("depth_m"),
             "speed_kmh": inf.get("speed_kmh"), "quality": inf.get("quality"), "quality_notes": inf.get("quality_notes", []),
             "outcome": inf.get("outcome", "in_play"), "rally": inf.get("rally"), "conf": round(min(1.0, h.strength / 3), 2),
         })

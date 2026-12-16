@@ -18,8 +18,12 @@ from .players import L_SH, L_WR, NOSE, R_SH, R_WR, L_HIP, R_HIP, Det
 TYPE_LABELS = {
     "serve": "Подача", "forehand": "Форхенд", "backhand": "Бэкхенд", "volley_fh": "Воллей справа",
     "volley_bh": "Воллей слева", "lob": "Свеча", "bandeja": "Бандеха", "vibora": "Вибора",
-    "smash": "Смэш", "bajada": "Бахада", "chiquita": "Чикита", "other": "Другое",
+    "smash": "Смэш (плоский)", "smash_x3": "Смэш по 3 (за заднюю стену)", "smash_x4": "Смэш по 4 (за боковую)",
+    "smash_kick": "Кик-смэш (рульо)", "bajada": "Бахада", "chiquita": "Чикита", "dejada": "Дропшот (дежада)",
+    "other": "Другое",
 }
+OVERHEAD_TYPES = ("bandeja", "vibora", "smash", "smash_x3", "smash_x4", "smash_kick", "bajada")
+SMASH_TYPES = ("smash", "smash_x3", "smash_x4", "smash_kick")
 
 
 # ---------------------------------------------------------------- мяч
@@ -510,26 +514,31 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
         is_fh = (side_val >= 0) == dominant_right
         side = "forehand" if is_fh else "backhand"
 
-        # скорость и глубина
+        # куда ушёл мяч: первый отскок на стороне соперника, иначе — место, где соперник принял мяч
         speed = depth = direction = None
-        bounce_info = None
+        bounce_info = landing = None
         if nb is not None:
-            opp_side = (nb.pos[1] >= NET_Y) != side_far
-            dist = float(np.hypot(*(nb.pos - d.pos)))
-            dt = (nb.frame - h.frame) / fps
-            if dt > 0.12 and opp_side:
-                speed = round(min(dist / dt * 3.6, 200), 0)
-            if opp_side:
-                depth = round(abs(nb.pos[1] - NET_Y), 1)
-                dx = nb.pos[0] - d.pos[0]
-                if abs(nb.pos[0] - COURT_W / 2) < 1.3:
-                    direction = "center"
-                elif abs(dx) < 2.5:
-                    direction = "parallel"
-                else:
-                    direction = "cross"
             bounce_info = {"frame": nb.frame, "pos": [round(float(nb.pos[0]), 2), round(float(nb.pos[1]), 2)],
                            "in_court": bool(nb.in_court)}
+            if (nb.pos[1] >= NET_Y) != side_far:
+                landing = {"pos": bounce_info["pos"], "in_court": bool(nb.in_court), "source": "bounce"}
+                dt = (nb.frame - h.frame) / fps
+                if dt > 0.12:
+                    speed = round(min(float(np.hypot(*(nb.pos - d.pos))) / dt * 3.6, 200), 0)
+        if landing is None and next_hit is not None and next_hit.team != h.team:
+            rp = next_hit.det.pos
+            if (rp[1] >= NET_Y) != side_far:
+                landing = {"pos": [round(float(rp[0]), 2), round(float(rp[1]), 2)], "in_court": True,
+                           "source": "receiver"}
+        if landing is not None:
+            lx, ly = landing["pos"]
+            depth = round(abs(ly - NET_Y), 1)
+            if abs(lx - COURT_W / 2) < 1.3:
+                direction = "center"
+            elif abs(lx - d.pos[0]) < 2.5:
+                direction = "parallel"
+            else:
+                direction = "cross"
 
         # свеча: мяч уходит высоко вверх в кадре или долго летит глубоко
         lob = False
@@ -537,8 +546,17 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
         if np.isfinite(by) and np.isfinite(seg[:, 1]).any():
             rise = by - np.nanmin(seg[:, 1])
             lob = rise > 0.16 * frame_h
-        if nb is not None and depth is not None and (nb.frame - h.frame) / fps > 1.5 and depth > 6.0:
+        if nb is not None and depth is not None and landing["source"] == "bounce" \
+                and (nb.frame - h.frame) / fps > 1.5 and depth > 6.0:
             lob = True
+
+        # где стоят соперники в момент удара (для дропшота/чикиты)
+        fp = players[h.frame]
+        opp_depths = [abs(o.pos[1] - NET_Y) for o in fp.dets if (o.pos[1] >= NET_Y) != side_far]
+        opp_deep = bool(opp_depths) and min(opp_depths) >= 5.0
+        opp_net = bool(opp_depths) and min(opp_depths) < 4.0
+        short = depth is not None and depth <= 3.5
+        slow = (speed or 0) < 50
 
         zone = zone_of(d.pos[1])
         if h.info.get("is_serve"):
@@ -546,6 +564,8 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
         elif overhead and not lob:
             if after_wall:
                 t = "bajada"
+            elif short and slow and not _steep_down(ball, h.frame, fps, frame_h):
+                t = "dejada"  # «бандеха», которая падает сразу за сеткой — укороченный сверху
             elif (speed or 0) >= 75 or (np.isfinite(by) and _steep_down(ball, h.frame, fps, frame_h)):
                 t = "smash"
             elif _lateral_swing(players, h, hand_i, fps):
@@ -554,16 +574,19 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
                 t = "bandeja"
         elif lob:
             t = "lob"
+        elif short and slow and zone != "back" and opp_deep:
+            t = "dejada"
         elif not bounced and not after_wall and zone != "back":
             t = "volley_fh" if is_fh else "volley_bh"
-        elif depth is not None and depth < 3.0 and zone != "net" and (speed or 99) < 45:
+        elif short and zone != "net" and (opp_net or (speed or 99) < 45):
             t = "chiquita"
         else:
             t = "forehand" if is_fh else "backhand"
 
         h.info.update({
-            "type": t, "side": side if t not in ("serve", "bandeja", "vibora", "smash", "bajada") else None,
-            "after_wall": bool(after_wall), "zone": zone, "bounce": bounce_info, "direction": direction,
+            "type": t, "side": side if t != "serve" and t not in OVERHEAD_TYPES else None,
+            "after_wall": bool(after_wall), "zone": zone, "bounce": bounce_info, "landing": landing,
+            "direction": direction,
             "depth_m": depth, "speed_kmh": speed, "overhead": bool(overhead),
         })
 
@@ -594,62 +617,187 @@ def _lateral_swing(players, h: Hit, hand_i: int, fps: float) -> bool:
     return abs(d[0]) > 1.3 * abs(d[1])
 
 
+# ---------------------------------------------------------------- смэш по 3 / по 4
+def refine_smashes(hits: list[Hit], rallies: list[dict], ball: np.ndarray, court: Court, fps: float,
+                   frame_w: int):
+    """Победный смэш, после которого мяч ушёл из корта: вбок (по 4) или через заднюю стену (по 3).
+
+    Только по траектории мяча в кадре после удара — грубая эвристика, её стоит проверять.
+    """
+    for r in rallies:
+        if not r["hits"]:
+            continue
+        h = r["hits"][-1]
+        if h.info.get("type") != "smash" or r.get("winner") != h.team:
+            continue
+        seg = ball[h.frame + int(0.15 * fps):min(len(ball), h.frame + int(2.5 * fps))]
+        ok = np.isfinite(seg[:, 0])
+        if ok.sum() < 4:
+            continue
+        xs, ys = seg[ok, 0], seg[ok, 1]
+        far = h.det.pos[1] < NET_Y  # бьём от камеры на дальнюю сторону
+        tgt_y = 20.0 if far else 0.0
+        left = court.to_image(np.array([[0.0, tgt_y]]))[0][0]
+        right = court.to_image(np.array([[COURT_W, tgt_y]]))[0][0]
+        margin = 0.03 * frame_w
+        if xs.max() > right + margin or xs.min() < left - margin:
+            h.info["type"] = "smash_x4"
+        else:
+            # мяч после отскока снова поднимается и уходит вверх из кадра / за стену
+            low = int(np.argmax(ys))
+            if low < len(ys) - 2 and ys[low] - ys[-1] > 0.15 * (ys.max() - ys.min() + 1) and ys[-1] < ys[0]:
+                h.info["type"] = "smash_x3"
+
+
 # ---------------------------------------------------------------- качество удара
-def score_quality(hits: list[Hit], rallies: list[dict]):
-    """Оценка 0..100 для ударов игроков нашей пары. Прозрачные правила, см. quality_notes."""
+def score_quality(hits: list[Hit], rallies: list[dict], players: list[FramePlayers] | None = None,
+                  fps: float = 30.0):
+    """Оценка 0..100 ударов нашей пары по правилам для каждого типа удара (см. docs/quality.md).
+
+    Шкала: 0–39 слабый · 40–59 нейтральный · 60–79 хороший · 80–100 отличный.
+    quality_notes объясняют, откуда взялись баллы.
+    """
+    def hitter_zone_later(h: Hit, sec: float):
+        if players is None:
+            return None
+        f = min(len(players) - 1, h.frame + int(sec * fps))
+        j = players[f].idx(h.role)
+        return zone_of(players[f].dets[j].pos[1]) if j >= 0 else None
+
     for i, h in enumerate(hits):
         inf = h.info
         r = rallies[inf["rally"]] if inf.get("rally") is not None and inf["rally"] < len(rallies) else None
-        last = r is not None and r["hits"][-1] is h
+        same = lambda k: 0 <= k < len(hits) and hits[k].info.get("rally") == inf.get("rally")  # noqa: E731
+        prv = hits[i - 1] if same(i - 1) else None
+        nxt = hits[i + 1] if same(i + 1) else None
+        last = r is not None and r["hits"] and r["hits"][-1] is h
         outcome = "in_play"
-        if last:
-            if r["winner"] == h.team:
-                outcome = "winner"
-            elif r["winner"] is not None:
-                outcome = "error"
+        if last and r["winner"] is not None:
+            outcome = "winner" if r["winner"] == h.team else "error"
         inf["outcome"] = outcome
         if h.role not in US_ROLES:
             continue
-        notes = []
-        q = 50.0
+        t = inf["type"]
+        depth, speed = inf.get("depth_m"), inf.get("speed_kmh")
+        lnd = inf.get("landing")
+        notes: list[str] = []
+
         if outcome == "winner":
-            inf["quality"], inf["quality_notes"] = 95, ["выигрыш очка"]
+            q = 100 if t in ("smash_x3", "smash_x4") else 92
+            inf["quality"], inf["quality_notes"] = q, ["выиграл очко"]
             continue
         if outcome == "error":
-            inf["quality"], inf["quality_notes"] = 5, ["ошибка: проигрыш очка"]
+            # вынужденная: соперник перед этим атаковал (смэш, вибора, быстрый мяч) или мяч после стекла
+            forced = prv is not None and prv.team != h.team and (
+                prv.info.get("type") in SMASH_TYPES + ("vibora", "bajada") or (prv.info.get("speed_kmh") or 0) >= 70)
+            if forced:
+                inf["quality"], inf["quality_notes"] = 25, ["вынужденная ошибка: соперник атаковал"]
+            else:
+                inf["quality"], inf["quality_notes"] = 5, ["невынужденная ошибка"]
             continue
-        t = inf["type"]
-        depth = inf.get("depth_m")
-        speed = inf.get("speed_kmh")
-        if depth is not None:
-            if t in ("lob", "forehand", "backhand", "bandeja", "vibora", "serve"):
+
+        q = 50.0
+        pressure = nxt is not None and nxt.team != h.team and nxt.info.get("after_wall")
+        opp_attacked = nxt is not None and nxt.team != h.team and nxt.info.get("type") in SMASH_TYPES + ("vibora",)
+        opp_defended_deep = nxt is not None and nxt.team != h.team and nxt.info.get("zone") == "back"
+
+        def add(v, note=None):
+            nonlocal q
+            q += v
+            if note:
+                notes.append(note)
+
+        if t == "serve":
+            if depth is not None and depth >= 6.0:
+                add(12, "подача в глубину")
+            if lnd and abs(lnd["pos"][0] - COURT_W / 2) > 3.0:
+                add(5, "к боковому стеклу")
+            if pressure:
+                add(10, "приём после стекла")
+            if nxt is not None and nxt.info.get("type") == "lob":
+                add(5, "соперник ответил свечой")
+        elif t == "lob":
+            if depth is not None:
                 if depth >= 7.5:
-                    q += 22; notes.append("глубоко")
-                elif depth >= 5:
-                    q += 8
-                elif t != "serve":
-                    q -= 12; notes.append("коротко")
-            if t in ("volley_fh", "volley_bh") and depth >= 6.5:
-                q += 12; notes.append("глубокий воллей")
-            if t == "chiquita" and depth <= 3.0:
-                q += 15; notes.append("низко к ногам")
-        if speed is not None and t in ("smash", "vibora", "volley_fh", "volley_bh", "forehand", "backhand"):
-            if speed >= 70:
-                q += 12; notes.append("быстро")
-            elif speed >= 50:
-                q += 5
-        if inf.get("direction") == "cross" and t in ("vibora", "bandeja", "volley_fh", "volley_bh"):
-            q += 4
-        # давление: следующий удар соперника — из защиты или после стекла
-        nxt = hits[i + 1] if i + 1 < len(hits) and hits[i + 1].info.get("rally") == inf.get("rally") else None
-        if nxt is not None and nxt.team != h.team:
-            if nxt.info.get("after_wall"):
-                q += 8; notes.append("соперник отбивал после стекла")
-            if nxt.info.get("type") == "lob" and t != "lob":
-                q += 4
-            if nxt.info.get("type") in ("smash", "vibora") and t == "lob":
-                q -= 15; notes.append("свечу атаковали")
-        if inf["zone"] == "mid" and t in ("volley_fh", "volley_bh"):
-            q -= 5; notes.append("из ничейной зоны")
+                    add(22, "глубокая свеча — до стекла")
+                elif depth >= 5.0:
+                    add(5)
+                else:
+                    add(-15, "короткая свеча")
+            if opp_attacked:
+                add(-20, "свечу атаковали смэшем/виборой")
+            elif opp_defended_deep or pressure:
+                add(10, "соперники отошли назад")
+            if hitter_zone_later(h, 1.5) == "net":
+                add(5, "после свечи вышел к сетке")
+        elif t in ("volley_fh", "volley_bh"):
+            if depth is not None and depth >= 6.5:
+                add(12, "глубокий воллей")
+            if inf.get("direction") == "cross":
+                add(4)
+            if speed is not None and speed >= 60:
+                add(8, "быстро")
+            if inf.get("zone") == "mid":
+                add(-6, "из ничейной зоны")
+            if pressure:
+                add(8, "соперник отбивал после стекла")
+            if opp_attacked:
+                add(-10, "соперник атаковал в ответ")
+        elif t in ("bandeja", "vibora"):
+            if depth is not None:
+                if depth >= 7.5:
+                    add(15, "в глубину, к стеклу")
+                elif depth < 5.0:
+                    add(-8, "коротко — легко атаковать")
+            z = hitter_zone_later(h, 1.0)
+            if z in ("net", "mid"):
+                add(10, "удержал сетку")
+            elif z == "back":
+                add(-8, "после удара откатился назад")
+            if t == "vibora" and speed is not None and speed >= 60:
+                add(8, "резко")
+            if pressure:
+                add(8, "соперник отбивал после стекла")
+            if opp_attacked:
+                add(-10, "соперник атаковал в ответ")
+        elif t in SMASH_TYPES:
+            if speed is not None and speed >= 75:
+                add(12, "мощно")
+            if nxt is not None and nxt.team != h.team:
+                add(-8, "смэш вернули")
+                if opp_attacked:
+                    add(-10)
+        elif t == "bajada":
+            if speed is not None and speed >= 60:
+                add(12, "резко")
+            if depth is not None and depth >= 6.0:
+                add(8, "глубоко")
+            if pressure:
+                add(8)
+        elif t in ("dejada", "chiquita"):
+            if depth is not None and depth <= 3.0:
+                add(15, "мягко сразу за сеткой" if t == "dejada" else "низко к ногам")
+            elif depth is not None and depth > 5.0:
+                add(-12, "длинно — не укороченный")
+            if opp_attacked:
+                add(-12, "соперник успел атаковать")
+            if t == "chiquita" and nxt is not None and nxt.team != h.team and nxt.info.get("type") == "lob":
+                add(6, "вынудил свечу")
+        else:  # форхенд/бэкхенд с отскока (часто — защита)
+            if inf.get("after_wall"):
+                add(5, "сложный мяч после стекла сохранён в игре")
+            if depth is not None:
+                if depth >= 7.5:
+                    add(12, "глубоко")
+                elif depth <= 4.0 and nxt is not None and nxt.info.get("zone") == "net":
+                    add(-6, "коротко под атаку у сетки")
+            if speed is not None and speed >= 60:
+                add(6, "быстро")
+            if opp_attacked:
+                add(-10, "соперник атаковал в ответ")
+            if pressure:
+                add(8, "соперник отбивал после стекла")
+        if depth is None and len(notes) == 0:
+            notes.append("мало данных о полёте мяча")
         inf["quality"] = int(max(0, min(100, round(q))))
         inf["quality_notes"] = notes
