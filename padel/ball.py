@@ -133,6 +133,11 @@ class BallDetector:
             imgs = (imgs - self.mean) / self.std
             idx = torch.tensor([[s - first + k for k in range(L)] for s in starts], device=self.device)
             xb = imgs[idx].flatten(1, 2).contiguous(memory_format=torch.channels_last)  # (B, 3*L, H, W)
+            if xb.shape[0] < self.batch_size:
+                # неполный пакет дополняем до полного: иначе cudnn.benchmark заново подбирает
+                # алгоритмы под новую форму, а это минуты на «последнем кадре»
+                pad = xb[-1:].expand(self.batch_size - xb.shape[0], *xb.shape[1:])
+                xb = torch.cat([xb, pad]).contiguous(memory_format=torch.channels_last)
             with torch.no_grad():
                 yb = self.model(xb)[0].float().sigmoid()
             for bi, s in enumerate(starts):

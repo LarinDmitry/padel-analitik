@@ -155,6 +155,17 @@ class PoseRunner:
             self.far_roi = None
 
     def _run(self, imgs, imgsz):
+        # перебор алгоритмов cudnn (его включает детектор мяча) для YOLO на больших фрагментах
+        # стоит минуты на каждую новую форму входа — здесь он не нужен
+        import torch
+        bench = torch.backends.cudnn.benchmark
+        torch.backends.cudnn.benchmark = False
+        try:
+            return self._run_impl(imgs, imgsz)
+        finally:
+            torch.backends.cudnn.benchmark = bench
+
+    def _run_impl(self, imgs, imgsz):
         res = self.model.predict(imgs, imgsz=imgsz, conf=0.25, iou=0.6, quantize=self.quantize,
                                  device=self.device, verbose=False, classes=[0])
         out = []
