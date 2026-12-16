@@ -26,6 +26,7 @@ WEB = ROOT / "web"
 app = FastAPI(title="Padel Analytics")
 _status: dict[str, dict] = {}
 _jobs: "queue.Queue[tuple[str, dict]]" = queue.Queue()
+_stop: dict[str, threading.Event] = {}
 _lock = threading.Lock()
 
 
@@ -70,13 +71,17 @@ def _worker():
                 _set_status(vid, stage=stage, progress=round(float(p), 4), eta_sec=None if eta is None else round(eta))
 
             d = DATA / vid
-            analyze(_source(vid), d, settings, prog)
+            ev = _stop.setdefault(vid, threading.Event())
+            res = analyze(_source(vid), d, settings, prog, should_stop=ev.is_set)
             (d / "edits.json").unlink(missing_ok=True)
-            _set_status(vid, status="done", stage="Готово", progress=1.0, eta_sec=0)
+            part = res.get("partial")
+            stage = f"Остановлено: разобрано {part['analyzed_sec'] / 60:.1f} мин" if part else "Готово"
+            _set_status(vid, status="done", stage=stage, progress=1.0, eta_sec=0)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             _set_status(vid, status="error", error=str(e) or e.__class__.__name__)
         finally:
+            _stop.pop(vid, None)
             _jobs.task_done()
 
 
@@ -200,6 +205,35 @@ async def start(vid: str, request: Request):
     settings = {**body, "video_name": info["name"], "video_id": vid}
     (_vdir(vid) / "settings.json").write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
     _set_status(vid, status="queued", stage="В очереди", progress=0.0, eta_sec=None, error=None)
+    _stop[vid] = threading.Event()
+    _jobs.put((vid, settings))
+    return {"ok": True}
+
+
+@app.post("/api/videos/{vid}/stop")
+def stop(vid: str):
+    """Остановить анализ и построить отчёт по уже разобранной части (продолжить можно позже)."""
+    _vdir(vid)
+    st = _get_status(vid)
+    if st["status"] not in ("queued", "running"):
+        raise HTTPException(409, "Анализ не идёт")
+    _stop.setdefault(vid, threading.Event()).set()
+    _set_status(vid, stage="Останавливаю и собираю отчёт по разобранной части…")
+    return {"ok": True}
+
+
+@app.post("/api/videos/{vid}/resume")
+def resume(vid: str):
+    """Продолжить прерванный анализ с теми же настройками (с места остановки)."""
+    d = _vdir(vid)
+    p = d / "settings.json"
+    if not p.exists():
+        raise HTTPException(400, "Нет сохранённых настроек — запустите анализ заново")
+    if _get_status(vid)["status"] in ("queued", "running"):
+        raise HTTPException(409, "Анализ уже идёт")
+    settings = json.loads(p.read_text(encoding="utf-8"))
+    _set_status(vid, status="queued", stage="В очереди", progress=0.0, eta_sec=None, error=None)
+    _stop[vid] = threading.Event()
     _jobs.put((vid, settings))
     return {"ok": True}
 

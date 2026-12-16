@@ -68,6 +68,21 @@ export function renderReport(root, opts) {
       h('button.btn', { onclick: () => window.print() }, 'Печать / PDF'),
       h('button.btn.ghost', { onclick: resetEdits, 'data-tip': 'Удалить все ручные правки' }, 'Сбросить правки')));
 
+  // частичный отчёт: анализ остановили раньше конца видео
+  let partialBanner = null;
+  if (result.partial) {
+    const ps = result.partial.analyzed_sec || 0;
+    partialBanner = h('div.card.no-print', { style: { margin: '0 0 14px', borderColor: '#d9a227' } },
+      h('div', { style: { fontWeight: '600' } }, `Разобрана только часть видео: ${fmtDur(ps)} из ${fmtDur(duration)}`),
+      h('div.muted.small', { style: { margin: '4px 0 10px' } }, 'Статистика ниже — только по этому отрезку. Продолжение начнётся с места остановки, уже разобранное не пересчитывается.'),
+      mode === 'local' && opts.videoId ? h('button.btn.primary', {
+        onclick: async (e) => {
+          e.target.disabled = true;
+          try { await api.resume(opts.videoId); location.hash = `#/progress/${encodeURIComponent(opts.videoId)}`; }
+          catch (err) { e.target.disabled = false; toast(`Не удалось продолжить: ${err.message}`); }
+        },
+      }, 'Продолжить анализ') : null);
+  }
   const playerHolder = h('div');
   const timeline = createTimeline({ duration, onSeek: (t) => clock.seek(t) });
   const timeLbl = h('span.time');
@@ -100,7 +115,7 @@ export function renderReport(root, opts) {
   const rallyWrap = h('div.table-wrap');
   const shotWrap = h('div.table-wrap');
   const doubtChk = h('input', { type: 'checkbox', onchange: (e) => { ui.onlyDoubt = e.target.checked; renderRallyTable(); } });
-  root.append(head, top, statsEl,
+  root.append(head, ...(partialBanner ? [partialBanner] : []), top, statsEl,
     h('div', { style: { marginTop: '16px' } },
       h('div.card', h('div.filters', h('h3', { style: { margin: 0 } }, 'Розыгрыши'), h('span.grow'), h('label.chk', doubtChk, 'только сомнительные')),
         h('div.muted.small', { style: { marginBottom: '6px' } }, 'Исправьте победителя кнопками «Мы»/«Они» — статистика пересчитается сразу. Повторный клик снимает правку.'),

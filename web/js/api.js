@@ -43,6 +43,10 @@ export const api = {
   calibrate: (id, points) => req('POST', `/api/videos/${enc(id)}/calibrate`, { points }),
   analyze: (id, body) => req('POST', `/api/videos/${enc(id)}/analyze`, body),
   status: (id) => req('GET', `/api/videos/${enc(id)}/status`),
+  /** остановить анализ и построить отчёт по разобранной части */
+  stop: (id) => req('POST', `/api/videos/${enc(id)}/stop`),
+  /** продолжить прерванный анализ с места остановки */
+  resume: (id) => req('POST', `/api/videos/${enc(id)}/resume`),
   result: (id) => req('GET', `/api/videos/${enc(id)}/result`),
   putEdits: (id, edits) => req('PUT', `/api/videos/${enc(id)}/edits`, edits),
   frameUrl: (id, t) => `/api/videos/${enc(id)}/frame?t=${Number(t).toFixed(2)}`,

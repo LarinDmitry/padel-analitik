@@ -54,7 +54,11 @@ def _unpack(a: np.ndarray) -> list[Det]:
     return [Det(box=r[:4].astype(np.float64), conf=float(r[4]), kpts=r[5:].reshape(17, 3).astype(np.float64)) for r in a]
 
 
-def detect_pass(video: Path, court: Court, workdir: Path, progress: Progress, device: str = "cuda") -> dict:
+CHECKPOINT_EVERY = 1500  # кадров между сохранениями промежуточного результата
+
+
+def detect_pass(video: Path, court: Court, workdir: Path, progress: Progress, device: str = "cuda",
+                should_stop: Callable[[], bool] | None = None) -> dict:
     """Позы всех людей + мяч по каждому кадру, один проход декодирования.
 
     Кэш: poses.pkl (зависит от калибровки — область дальней половины) и ball.npy (не зависит ни от чего).
@@ -87,19 +91,37 @@ def detect_pass(video: Path, court: Court, workdir: Path, progress: Progress, de
         progress("Детекции взяты из кэша", 0.85, 0)
         return {**data, "ball": ball}
 
+    # продолжение прерванного анализа (только для полного прохода: позы + мяч)
+    partial_path = workdir / "partial.pkl"
+    done = 0
+    persons: list[np.ndarray] = []
+    hists: list[list] = []
+    ball_prev = np.zeros((0, 3), np.float32)
+    if need_pose and need_ball and partial_path.exists():
+        try:
+            with open(partial_path, "rb") as fh:
+                part = pickle.load(fh)
+            if part.get("key") == key:
+                done = int(part["done"])
+                persons, hists = part["persons"][:done], part["hists"][:done]
+                ball_prev = part["ball"][:done]
+        except Exception:  # noqa: BLE001
+            done = 0
+
     ball_det = None
     if need_ball:
         ball_det = BallDetector(str(BALL_MODEL), device=device)
         ball_det.begin(pw, ph)
     cap = cv2.VideoCapture(str(video))
+    if done:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, done)
     n = meta["frames"]
-    persons: list[np.ndarray] = []
-    hists: list[list] = []
     batch: list[np.ndarray] = []
     t0 = time.time()
-    i = 0
+    i = done
     floor = [None]
     what = "позы игроков и мяч" if need_pose and need_ball else ("позы игроков" if need_pose else "мяч")
+    stopped = False
 
     def run_batch():
         res = pose.predict(batch)
@@ -110,7 +132,22 @@ def detect_pass(video: Path, court: Court, workdir: Path, progress: Progress, de
             hists.append([torso_hist(fr, d, floor[0]) for d in dets])
         batch.clear()
 
+    def checkpoint():
+        """Сохраняем то, что уже посчитано (мяч отстаёт на пару кадров — режем по меньшему)."""
+        if not (need_pose and need_ball):
+            return
+        ball_now = np.concatenate([ball_prev, np.array(ball_det.results, np.float32).reshape(-1, 3)])
+        upto = min(len(persons), len(ball_now))
+        with open(partial_path.with_suffix(".tmp"), "wb") as fh:
+            pickle.dump({"key": key, "done": upto, "persons": persons[:upto], "hists": hists[:upto],
+                         "ball": ball_now[:upto]}, fh)
+        partial_path.with_suffix(".tmp").replace(partial_path)
+
     while True:
+        # остановка поддерживается для полного прохода (позы + мяч); догон одной сети идёт быстро
+        if should_stop is not None and need_pose and need_ball and i % 15 == 0 and should_stop():
+            stopped = True
+            break
         ok, frame = cap.read()
         if not ok:
             break
@@ -126,24 +163,56 @@ def detect_pass(video: Path, court: Court, workdir: Path, progress: Progress, de
         if i % 60 == 0:
             el = time.time() - t0
             frac = i / max(n, 1)
-            eta = el / frac * (1 - frac) if frac > 0.02 else None
+            frac_session = (i - done) / max(n - done, 1)
+            eta = el / frac_session * (1 - frac_session) if frac_session > 0.02 else None
             progress(f"Нейросети ({what}): кадр {i} из {n}", 0.02 + 0.83 * frac, eta)
+        if i % CHECKPOINT_EVERY == 0:
+            if need_pose and batch:
+                run_batch()
+            checkpoint()
     if need_pose and batch:
         run_batch()
     cap.release()
     if need_ball:
-        ball = ball_det.finish()
-        ball[:, :2] /= scale  # обратно в пиксели исходного видео
-        np.save(ball_cache, ball)
-    if need_pose:
-        for a in persons:
+        ball = np.concatenate([ball_prev, ball_det.finish()])
+    processed = min(len(persons), len(ball)) if (need_pose and need_ball) else i
+    if stopped:
+        checkpoint()
+
+    def finalize(arr_persons, arr_ball):
+        """Масштаб обратно к исходному видео; при остановке — добиваем пустыми кадрами до конца видео."""
+        b = arr_ball.copy()
+        b[:, :2] /= scale
+        out_p = []
+        for a in arr_persons:
+            a = a.copy()
             if len(a):
                 a[:, :4] /= scale
                 a[:, 5::3] /= scale
                 a[:, 6::3] /= scale
+            out_p.append(a)
+        return out_p, b
+
+    if stopped:
+        p_out, b_out = finalize(persons[:processed], ball[:processed])
+        pad = max(0, n - len(p_out))
+        p_out = p_out + [np.zeros((0, 56), np.float32)] * pad
+        h_out = hists[:processed] + [[]] * pad
+        b_out = np.concatenate([b_out, np.full((pad, 3), np.nan, np.float32)])
+        return {"key": key, "persons": p_out[:n], "hists": h_out[:n], "meta": meta, "ball": b_out[:n],
+                "partial_frames": processed}
+
+    if need_ball:
+        b = ball.copy()
+        b[:, :2] /= scale
+        ball = b
+        np.save(ball_cache, ball)
+    if need_pose:
+        persons, _ = finalize(persons, np.zeros((0, 3), np.float32))
         data = {"key": key, "persons": persons, "hists": hists, "meta": meta}
         with open(pose_cache, "wb") as fh:
             pickle.dump(data, fh)
+    partial_path.unlink(missing_ok=True)
     return {**data, "ball": ball}
 
 
@@ -188,7 +257,8 @@ def find_seed(frames_dets: list[list[Det]], fps: float, seed: dict) -> tuple[int
 
 
 # ---------------------------------------------------------------- главный вход
-def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, device: str = "cuda") -> dict:
+def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, device: str = "cuda",
+            should_stop: Callable[[], bool] | None = None) -> dict:
     workdir.mkdir(parents=True, exist_ok=True)
     meta = video_meta(video)
     fps, n, W, H = meta["fps"], meta["frames"], meta["width"], meta["height"]
@@ -196,7 +266,7 @@ def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, devi
     court = Court.from_points({k: tuple(v) for k, v in calib.items()}, (W, H))
     progress("Подготовка нейросетей", 0.01, None)
 
-    raw = detect_pass(video, court, workdir, progress, device)
+    raw = detect_pass(video, court, workdir, progress, device, should_stop)
     n = len(raw["persons"])
     progress("Игроки на корте и слежение", 0.87, None)
 
@@ -225,6 +295,9 @@ def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, devi
 
     progress("Сборка отчёта", 0.97, None)
     result = _assemble(meta, settings, court, players, ball, hits, bounces, rallies, fps)
+    if raw.get("partial_frames") is not None:
+        pf = int(raw["partial_frames"])
+        result["partial"] = {"analyzed_frames": pf, "analyzed_sec": round(pf / fps, 1)}
     with open(workdir / "result.json", "w", encoding="utf-8") as fh:
         json.dump(result, fh, ensure_ascii=False, separators=(",", ":"))
     progress("Готово", 1.0, 0)

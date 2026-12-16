@@ -9,7 +9,16 @@ export function renderProgress(root, { video }) {
   const stage = h('div', { style: { fontSize: '16px' } }, 'Подготовка…');
   const meta = h('div.muted.small');
   const err = h('div.error-box', { hidden: true });
-  const actions = h('div.row', { style: { marginTop: '14px' } }, h('a.btn', { href: '#/' }, '← К списку'));
+  const stopBtn = h('button.btn.primary', {
+    hidden: true,
+    'data-tip': 'Прервать анализ и сразу получить отчёт по уже разобранной части видео. Продолжить можно позже из отчёта.',
+    onclick: async () => {
+      stopBtn.disabled = true;
+      stopBtn.textContent = 'Останавливаю…';
+      try { await api.stop(video.id); } catch (e) { stopBtn.disabled = false; stopBtn.textContent = 'Остановить и показать результат'; meta.textContent = `Не удалось остановить: ${e.message}`; }
+    },
+  }, 'Остановить и показать результат');
+  const actions = h('div.row', { style: { marginTop: '14px' } }, h('a.btn', { href: '#/' }, '← К списку'), stopBtn);
   root.append(h('div.card', { style: { maxWidth: '640px', margin: '40px auto' } },
     h('h1', 'Анализ видео'), h('div.muted', { style: { marginBottom: '16px' } }, video ? video.name : ''),
     stage, h('div.progress', { style: { margin: '12px 0' } }, bar), meta, err, actions,
@@ -24,6 +33,7 @@ export function renderProgress(root, { video }) {
       bar.style.width = `${(p * 100).toFixed(1)}%`;
       stage.textContent = s.stage || ({ queued: 'В очереди…', running: 'Анализ…', idle: 'Анализ не запущен' }[s.status] || s.status);
       meta.textContent = `${Math.round(p * 100)}%${s.eta_sec != null && s.status === 'running' ? ` · осталось примерно ${fmtDur(s.eta_sec)}` : ''}`;
+      stopBtn.hidden = !(s.status === 'running' || s.status === 'queued');
       if (s.status === 'done') { location.hash = `#/report/${encodeURIComponent(video.id)}`; return; }
       if (s.status === 'error') {
         err.textContent = `Ошибка анализа: ${s.error || 'неизвестная ошибка'}`;
