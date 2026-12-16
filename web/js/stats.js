@@ -1,65 +1,189 @@
 // Вся статистика отчёта считается здесь из result.json + edits (чистые функции).
 // result должен быть предварительно приведён normalizeResult() (пара p1/p2, tracks).
+// Все показатели строятся по «действующим» данным: авто-удары с правками + добавленные вручную.
 import { zoneOf, netDist } from './court.js';
-import { SHOT_LABEL } from './labels.js';
+import { SHOT_LABEL, OVERHEAD_TYPES, SMASH_TYPES } from './labels.js';
 import { fmt, plural } from './util.js';
+import { applyH } from './homography.js';
 import { PLAYER_KEYS } from './normalize.js';
 
-const OVERHEADS = ['bandeja', 'vibora', 'smash', 'bajada'];
-const ATTACKING = ['smash', 'vibora', 'bajada', 'bandeja', 'volley_fh', 'volley_bh'];
+const OVERHEADS = OVERHEAD_TYPES;
+const ATTACKING = [...SMASH_TYPES, 'vibora', 'bandeja', 'volley_fh', 'volley_bh'];
 export const UNCERTAIN_CONF = 0.6;
+/** допуск по времени при отнесении удара к розыгрышу, с */
+const RALLY_PAD = 0.5;
 
 const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
 const clamp100 = (v) => Math.max(0, Math.min(100, v));
 const fmtP = (v) => `${Math.round(v * 100)}%`;
+const teamOf = (player) => (player === 'opp' ? 'them' : 'us');
+const r2 = (v) => Math.round(v * 100) / 100;
 
-export function emptyEdits() { return { rallies: {}, hits: {} }; }
+export function emptyEdits() { return { rallies: {}, hits: {}, added_hits: [] }; }
 
 export function normalizeEdits(e) {
   const out = emptyEdits();
   if (e && typeof e === 'object') {
-    if (e.rallies && typeof e.rallies === 'object') Object.assign(out.rallies, e.rallies);
-    if (e.hits && typeof e.hits === 'object') Object.assign(out.hits, e.hits);
+    if (e.rallies && typeof e.rallies === 'object') for (const [k, v] of Object.entries(e.rallies)) if (v && typeof v === 'object') out.rallies[k] = { ...v };
+    if (e.hits && typeof e.hits === 'object') for (const [k, v] of Object.entries(e.hits)) if (v && typeof v === 'object') out.hits[k] = { ...v };
+    if (Array.isArray(e.added_hits)) {
+      for (const a of e.added_hits) if (a && typeof a === 'object' && a.uid != null && Number.isFinite(a.t)) out.added_hits.push({ ...a, uid: String(a.uid) });
+    }
   }
   return out;
 }
 
-/** Действующие значения розыгрышей/ударов с учётом правок */
+/** корт: мяч в пределах 10×20 м */
+export const inCourt = (p) => p[0] >= 0 && p[0] <= 10 && p[1] >= 0 && p[1] <= 20;
+
+/** направление удара по точке «куда» (как в padel/events.py) */
+export function directionOf(from, to) {
+  if (!to) return null;
+  if (Math.abs(to[0] - 5) < 1.3) return 'center';
+  if (from && Math.abs(to[0] - from[0]) < 2.5) return 'parallel';
+  return 'cross';
+}
+
+/**
+ * Позиция игрока на кадре: p1/p2 — из покадровой дорожки (ближайший кадр с позицией ±0,5 с),
+ * соперник — ближайший к мячу (по проекции на пол) соперник из players.frames.
+ */
+export function positionAt(result, player, frame) {
+  const fps = result.video?.fps || 30;
+  if (player === 'p1' || player === 'p2') {
+    const pos = result.tracks?.[player]?.pos || [];
+    const lim = Math.round(fps * 0.5);
+    for (let d = 0; d <= lim; d++) {
+      const a = pos[frame - d], b = pos[frame + d];
+      if (a) return a;
+      if (b) return b;
+    }
+    return null;
+  }
+  const PF = result.players;
+  if (!PF?.frames?.length) return null;
+  const step = PF.step || 1;
+  const i0 = Math.max(0, Math.min(PF.frames.length - 1, Math.round(frame / step)));
+  let list = null;
+  for (let d = 0; d < 6 && !list; d++) {
+    for (const i of [i0 - d, i0 + d]) {
+      const opps = (PF.frames[i] || []).filter((p) => p.role === 'opp' && p.pos);
+      if (opps.length) { list = opps; break; }
+    }
+  }
+  if (!list) return null;
+  // мяч около удара → ближайший к нему соперник
+  const H = result.court?.H, ball = result.ball?.px || [];
+  let bm = null;
+  if (H) for (let d = 0; d <= 4 && !bm; d++) for (const f of [frame - d, frame + d]) { const b = ball[f]; if (b) { bm = applyH(H, b[0], b[1]); break; } }
+  if (bm && Number.isFinite(bm[0])) {
+    let best = null, bd = Infinity;
+    for (const p of list) { const dd = Math.hypot(p.pos[0] - bm[0], p.pos[1] - bm[1]); if (dd < bd) { bd = dd; best = p; } }
+    return best.pos;
+  }
+  return list.reduce((m, p) => (!m || netDist(p.pos[1]) < netDist(m[1]) ? p.pos : m), null);
+}
+
+function autoLanding(h) {
+  if (h.landing && h.landing.pos) return { pos: h.landing.pos, in_court: h.landing.in_court !== false, source: h.landing.source || 'bounce' };
+  if (h.bounce && h.bounce.pos) return { pos: h.bounce.pos, in_court: h.bounce.in_court !== false, source: 'bounce' };
+  return null;
+}
+
+/**
+ * Действующие удары и розыгрыши с учётом правок.
+ * Удар: {key, id, added, player, team, t, frame, type, typeEff, zone, pos, landing, direction, depth_m, quality, qualityApprox,
+ *        deleted, ok, edited, editedFields, rally, active, outcomeEff, auto (исходный удар или null)}
+ */
 export function buildView(result, edits) {
-  const hitById = new Map();
-  const hits = (result.hits || []).map((h) => {
-    const e = edits.hits[String(h.id)] || {};
-    const v = { ...h, deleted: !!e.deleted, typeEff: e.type || h.type, typeEdited: !!e.type && e.type !== h.type };
-    hitById.set(h.id, v);
-    return v;
-  });
+  const fps = result.video?.fps || 30;
+  const hits = [];
+  for (const h of result.hits || []) {
+    const key = String(h.id);
+    const e = edits.hits[key] || {};
+    const f = new Set(Object.keys(e).filter((k) => !['ok', 'deleted'].includes(k) && e[k] !== undefined));
+    const player = e.player || h.player;
+    const t = Number.isFinite(e.t) ? e.t : h.t;
+    const frame = Number.isFinite(e.t) ? Math.round(t * fps) : h.frame;
+    const moved = player !== h.player || frame !== h.frame;
+    const pos = moved ? (positionAt(result, player, frame) || h.pos) : h.pos;
+    const zone = e.zone || (moved && pos ? zoneOf(pos[1]) : h.zone);
+    let landing = autoLanding(h);
+    let direction = h.direction ?? null, depth = h.depth_m ?? null;
+    if ('to' in e) {
+      landing = e.to ? { pos: e.to, in_court: inCourt(e.to), source: 'manual' } : null;
+      direction = landing ? directionOf(pos, landing.pos) : null;
+      depth = landing ? r2(netDist(landing.pos[1])) : null;
+    } else if (landing && direction == null) {
+      direction = directionOf(pos, landing.pos);
+      depth = depth ?? r2(netDist(landing.pos[1]));
+    }
+    const type = e.type || h.type;
+    hits.push({
+      ...h, key, auto: h, added: false, player, team: teamOf(player), t, frame, type, typeEff: type, zone, pos, landing,
+      direction, depth_m: depth, deleted: !!e.deleted, ok: !!e.ok,
+      typeEdited: type !== h.type, edited: f.size > 0, editedFields: f,
+      qualityApprox: h.quality != null && (type !== h.type || player !== h.player || 'to' in e),
+    });
+  }
+  for (const a of edits.added_hits || []) {
+    const player = a.player || 'p1';
+    const frame = Math.round(a.t * fps);
+    const pos = positionAt(result, player, frame);
+    const landing = a.to ? { pos: a.to, in_court: inCourt(a.to), source: 'manual' } : null;
+    const type = a.type || 'other';
+    hits.push({
+      key: `u:${a.uid}`, id: `u:${a.uid}`, uid: a.uid, auto: null, added: true, player, team: teamOf(player), t: a.t, frame, type, typeEff: type,
+      zone: a.zone || (pos ? zoneOf(pos[1]) : null), pos, landing,
+      direction: landing ? directionOf(pos, landing.pos) : null, depth_m: landing ? r2(netDist(landing.pos[1])) : null,
+      speed_kmh: null, quality: null, quality_notes: [], qualityApprox: false, after_wall: false, is_return: false, side: null,
+      deleted: false, ok: true, typeEdited: false, edited: true, editedFields: new Set(),
+    });
+  }
+  hits.sort((a, b) => a.t - b.t);
+
   const rallies = (result.rallies || []).map((r) => {
     const e = edits.rallies[String(r.id)] || {};
     const winnerEff = e.winner || r.winner || null;
-    const winnerEdited = !!e.winner;
-    const rHits = (r.hits || []).map((id) => hitById.get(id)).filter((h) => h && !h.deleted);
-    let ender = r.ender_hit != null ? hitById.get(r.ender_hit) : null;
-    if (!ender || ender.deleted) ender = rHits.length ? rHits[rHits.length - 1] : null;
+    const winnerEdited = !!e.winner && e.winner !== r.winner;
     return {
-      ...r, deleted: !!e.deleted, winnerEff, winnerEdited,
-      uncertain: !winnerEdited && (r.winner == null || (r.winner_conf ?? 0) < UNCERTAIN_CONF),
-      activeHits: rHits, ender, shots: rHits.length, dur: Math.max(0, (r.end ?? 0) - (r.start ?? 0)),
+      ...r, deleted: !!e.deleted, winnerEff, winnerEdited, enderEdit: e.ender || null,
+      uncertain: !e.winner && !e.ender && (r.winner == null || (r.winner_conf ?? 0) < UNCERTAIN_CONF),
+      dur: Math.max(0, (r.end ?? 0) - (r.start ?? 0)), activeHits: [],
     };
   });
   const rallyById = new Map(rallies.map((r) => [r.id, r]));
-  for (const h of hits) {
-    const r = rallyById.get(h.rally);
-    h.active = !h.deleted && !(r && r.deleted);
-    h.outcomeEff = 'in_play';
+  // принадлежность к розыгрышу — по времени удара
+  for (const x of hits) {
+    let best = null, bd = Infinity;
+    for (const r of rallies) {
+      const d = x.t < r.start ? r.start - x.t : x.t > r.end ? x.t - r.end : 0;
+      if (d <= RALLY_PAD && d < bd) { bd = d; best = r; }
+    }
+    x.rally = best ? best.id : null;
+    x.active = !x.deleted && !(best && best.deleted);
+    x.outcomeEff = 'in_play';
+    if (best && x.active) best.activeHits.push(x);
   }
   for (const r of rallies) {
-    if (r.deleted || !r.ender || !r.winnerEff) continue;
-    r.ender.outcomeEff = r.ender.team === r.winnerEff ? 'winner' : 'error';
+    r.shots = r.activeHits.length;
+    const last = r.activeHits[r.activeHits.length - 1] || null;
+    if (r.enderEdit) {
+      r.enderPlayer = r.enderEdit;
+      r.enderHit = [...r.activeHits].reverse().find((x) => x.player === r.enderEdit) || null;
+    } else {
+      r.enderHit = last;
+      r.enderPlayer = last ? last.player : null;
+    }
+    r.ender = r.enderHit; // совместимость
+    r.endOutcome = !r.deleted && r.winnerEff && r.enderPlayer ? (teamOf(r.enderPlayer) === r.winnerEff ? 'winner' : 'error') : null;
+    if (r.endOutcome && r.enderHit) r.enderHit.outcomeEff = r.endOutcome;
   }
-  return { hits, rallies, hitById, rallyById };
+  const hitByKey = new Map(hits.map((x) => [x.key, x]));
+  return { hits, rallies, hitByKey, hitById: hitByKey, rallyById };
 }
 
-/** Основной расчёт: общий блок пары + статистика каждого игрока */
+/** Основной расчёт: общий блок пары + статистика каждого игрока и обоих вместе */
 export function computeStats(result, edits) {
   const view = buildView(result, edits);
   const fps = result.video?.fps || 30;
@@ -75,7 +199,7 @@ export function computeStats(result, edits) {
   // кто закончил очко
   const enders = { p1: { won: 0, lost: 0 }, p2: { won: 0, lost: 0 }, opp: { won: 0, lost: 0 } };
   for (const r of decided) {
-    const p = r.ender?.player;
+    const p = r.enderPlayer;
     if (!enders[p]) continue;
     if (r.winnerEff === 'us') enders[p].won++; else enders[p].lost++;
   }
@@ -98,44 +222,87 @@ export function computeStats(result, edits) {
   for (const k of PLAYER_KEYS) smooth[k] = smoothTrack(result.tracks?.[k]?.pos || [], 2);
   const sync = pairSync(smooth.p1, smooth.p2, mask);
 
+  const ctx = { result, view, decided, active, mask, fps, frames, smooth, sync };
   const players = {};
-  for (const k of PLAYER_KEYS) players[k] = computePlayer({ result, view, key: k, decided, active, mask, fps, frames, smooth: smooth[k], sync });
+  for (const k of PLAYER_KEYS) players[k] = computePlayer(ctx, k);
+  const both = { key: 'both', ...computeShotsAndBall(ctx, PLAYER_KEYS) };
 
-  const stats = { view, points, players, sync, fps };
+  const stats = { view, points, players, both, sync, fps };
   stats.pairTips = computePairTips(stats, result);
   return stats;
 }
 
-function computePlayer({ result, view, key, decided, active, mask, fps, frames, smooth, sync }) {
-  const tHits = view.hits.filter((h) => h.active && h.player === key);
+/** удары, виннеры/ошибки, размещение, направления, свечи/подачи — по набору игроков */
+function computeShotsAndBall({ view, decided, fps, smooth }, keys) {
+  const tHits = view.hits.filter((x) => x.active && keys.includes(x.player));
   const byType = {};
   const typeRow = (t) => (byType[t] ||= { type: t, n: 0, q: [], winners: 0, errors: 0, ue: 0 });
-  for (const h of tHits) {
-    const row = typeRow(h.typeEff);
+  for (const x of tHits) {
+    const row = typeRow(x.type);
     row.n++;
-    if (h.quality != null) row.q.push(h.quality);
+    if (x.quality != null) row.q.push(x.quality);
   }
   let winners = 0, errors = 0, ue = 0;
   for (const r of decided) {
-    const e = r.ender;
-    if (!e || e.player !== key || !e.active) continue;
-    const row = typeRow(e.typeEff);
-    if (r.winnerEff === 'us') { row.winners++; winners++; } else {
-      row.errors++; errors++;
+    if (!keys.includes(r.enderPlayer)) continue;
+    const e = r.enderHit;
+    const row = e ? typeRow(e.type) : null;
+    if (r.endOutcome === 'winner') { winners++; if (row) row.winners++; } else {
+      errors++; if (row) row.errors++;
       // невынужденная: предыдущий удар соперника не атакующий и не быстрый (< 70 км/ч), сам удар не после стекла
-      const idx = r.activeHits.indexOf(e);
-      const prev = idx > 0 ? r.activeHits[idx - 1] : null;
-      const forced = (prev && prev.team === 'them' && (ATTACKING.includes(prev.typeEff) || (prev.speed_kmh ?? 0) >= 70)) || e.after_wall;
-      if (!forced) { row.ue++; ue++; }
+      const idx = e ? r.activeHits.indexOf(e) : r.activeHits.length;
+      let prev = null;
+      for (let i = idx - 1; i >= 0; i--) if (r.activeHits[i].team === 'them') { prev = r.activeHits[i]; break; }
+      const forced = (prev && (ATTACKING.includes(prev.type) || (prev.speed_kmh ?? 0) >= 70)) || (e && e.after_wall);
+      if (!forced) { ue++; if (row) row.ue++; }
     }
   }
-  const types = Object.values(byType).map((r) => ({ ...r, avgQ: avg(r.q) })).sort((a, b) => b.n - a.n);
-  const qAll = tHits.filter((h) => h.quality != null).map((h) => h.quality);
+  const types = Object.values(byType).filter((r) => r.n || r.winners || r.errors).map((r) => ({ ...r, avgQ: avg(r.q) })).sort((a, b) => b.n - a.n);
+  const qAll = tHits.filter((x) => x.quality != null).map((x) => x.quality);
   const shots = {
     n: tHits.length, types, winners, errors, ue,
     ueRate: decided.length ? ue / decided.length : null,
     avgQ: avg(qAll), hits: tHits,
   };
+
+  // ---- куда летят удары ----
+  const placement = tHits.filter((x) => x.landing && x.landing.pos).map((x) => ({
+    id: x.key, x: x.landing.pos[0], y: x.landing.pos[1], type: x.type, outcome: x.outcomeEff, inCourt: x.landing.in_court,
+    source: x.landing.source, t: x.t, player: x.player,
+  }));
+  const dirCnt = { parallel: 0, center: 0, cross: 0 };
+  for (const x of tHits) if (x.type !== 'serve' && dirCnt[x.direction] != null) dirCnt[x.direction]++;
+  const directions = { cnt: dirCnt, total: dirCnt.parallel + dirCnt.center + dirCnt.cross };
+
+  // ---- свечи и подачи ----
+  const lobs = tHits.filter((x) => x.type === 'lob');
+  const lobDepths = lobs.map((x) => x.depth_m).filter((d) => d != null);
+  const deepLobs = lobs.filter((x) => x.depth_m != null && x.depth_m >= 7 && (!x.landing || x.landing.in_court));
+  let deepLobNet = 0;
+  for (const x of deepLobs) {
+    const sm = smooth[x.player] || [];
+    const f1 = Math.min(sm.length - 1, x.frame + Math.round(3 * fps));
+    for (let f = x.frame; f <= f1; f++) { const p = sm[f]; if (p && netDist(p[1]) < 4) { deepLobNet++; break; } }
+  }
+  const serves = tHits.filter((x) => x.type === 'serve');
+  const servesKnown = serves.filter((x) => x.landing && x.landing.source !== 'receiver');
+  const servesIn = servesKnown.filter((x) => x.landing.in_court).length;
+  const serveErrors = serves.filter((x) => x.outcomeEff === 'error').length;
+  const extra = {
+    lobs: { n: lobs.length, avgDepth: avg(lobDepths), nDepth: lobDepths.length, deep: deepLobs.length, deepNet: deepLobNet },
+    serves: {
+      n: serves.length, known: servesKnown.length,
+      inPct: servesKnown.length ? servesIn / servesKnown.length : (serves.length ? 1 - serveErrors / serves.length : null),
+      avgQ: avg(serves.filter((x) => x.quality != null).map((x) => x.quality)),
+    },
+  };
+  return { shots, placement, directions, extra };
+}
+
+function computePlayer(ctx, key) {
+  const { result, active, mask, fps, frames, sync } = ctx;
+  const smooth = ctx.smooth[key];
+  const base = computeShotsAndBall(ctx, [key]);
 
   // ---- позиционирование ----
   const pos = result.tracks?.[key]?.pos || [];
@@ -172,37 +339,7 @@ function computePlayer({ result, view, key, decided, active, mask, fps, frames, 
     coverage: frames ? trackedFrames / frames : null, derived: !!result.tracks?.[key]?.derived,
   };
 
-  // ---- размещение ----
-  const placement = tHits.filter((h) => h.bounce && h.bounce.pos).map((h) => ({
-    id: h.id, x: h.bounce.pos[0], y: h.bounce.pos[1], type: h.typeEff, outcome: h.outcomeEff, inCourt: h.bounce.in_court, t: h.t,
-  }));
-  const dirCnt = { parallel: 0, center: 0, cross: 0 };
-  for (const h of tHits) if (h.typeEff !== 'serve' && dirCnt[h.direction] != null) dirCnt[h.direction]++;
-  const directions = { cnt: dirCnt, total: dirCnt.parallel + dirCnt.center + dirCnt.cross };
-
-  // ---- свечи и подачи ----
-  const lobs = tHits.filter((h) => h.typeEff === 'lob');
-  const lobDepths = lobs.map((h) => h.depth_m).filter((d) => d != null);
-  const deepLobs = lobs.filter((h) => h.depth_m != null && h.depth_m >= 7 && (!h.bounce || h.bounce.in_court));
-  let deepLobNet = 0;
-  for (const h of deepLobs) {
-    const f1 = Math.min(smooth.length - 1, h.frame + Math.round(3 * fps));
-    for (let f = h.frame; f <= f1; f++) { const p = smooth[f]; if (p && netDist(p[1]) < 4) { deepLobNet++; break; } }
-  }
-  const serves = tHits.filter((h) => h.typeEff === 'serve');
-  const servesKnown = serves.filter((h) => h.bounce);
-  const servesIn = servesKnown.filter((h) => h.bounce.in_court).length;
-  const serveErrors = serves.filter((h) => h.outcomeEff === 'error').length;
-  const extra = {
-    lobs: { n: lobs.length, avgDepth: avg(lobDepths), nDepth: lobDepths.length, deep: deepLobs.length, deepNet: deepLobNet },
-    serves: {
-      n: serves.length, known: servesKnown.length,
-      inPct: servesKnown.length ? servesIn / servesKnown.length : (serves.length ? 1 - serveErrors / serves.length : null),
-      avgQ: avg(serves.filter((h) => h.quality != null).map((h) => h.quality)),
-    },
-  };
-
-  const ps = { key, shots, positioning, placement, directions, extra, sync };
+  const ps = { key, ...base, positioning, sync };
   ps.profile = computeProfile(ps);
   ps.tips = computeTips(ps);
   return ps;
@@ -266,7 +403,7 @@ function pairSync(a, b, mask) {
 export const PROFILE_HELP = {
   serve: 'Подача = 60% × доля подач в корт + 40% × среднее качество подач (0–100).\nНужно ≥ 2 подачи.',
   net: 'Игра у сетки = 60% × среднее качество ударов из зоны у сетки + 40% × min(100, доля времени у сетки / 45% × 100).\nНужно ≥ 3 удара у сетки.',
-  overhead: 'Верхние удары (бандеха, вибора, смэш, бахада) = 70% × среднее качество + 30% × (100 − % ошибок).\nНужно ≥ 2 удара.',
+  overhead: 'Верхние удары (бандеха, вибора, ганча, смэши, руло, бахада) = 70% × среднее качество + 30% × (100 − % ошибок).\nНужно ≥ 2 удара.',
   defense: 'Защита (удары с задней линии) = 60% × среднее качество + 40% × (100 − 5 × % ошибок).\nНужно ≥ 3 удара.',
   position: 'Позиционирование = 70% × 100 × (доля у сетки × 1 + доля сзади × 0,7 + доля в ничейной зоне × 0,15) + 30% × % времени в одной зоне с партнёром.',
   stability: 'Стабильность = 100 − 5 × (ошибки / все удары × 100).\n2% ошибок → 90, 10% → 50.\nНужно ≥ 5 ударов.',
@@ -286,7 +423,7 @@ function computeProfile(s) {
   const netShare = s.positioning.zones ? s.positioning.zones.net : 0;
   const qNet = qOf(netHits);
   out.net = netHits.length >= 3 && qNet != null ? clamp100(0.6 * qNet + 0.4 * Math.min(100, netShare / 0.45 * 100)) : null;
-  const oh = hits.filter((h) => OVERHEADS.includes(h.typeEff));
+  const oh = hits.filter((h) => OVERHEADS.includes(h.type));
   const qOh = qOf(oh);
   out.overhead = oh.length >= 2 && qOh != null ? clamp100(0.7 * qOh + 0.3 * (1 - errRate(oh)) * 100) : null;
   const back = hits.filter((h) => h.zone === 'back');
@@ -327,9 +464,9 @@ function computeTips(s) {
   const d = s.directions;
   if (d.total >= 10 && d.cnt.cross / d.total > 0.65) add('bad', 25, `${fmtP(d.cnt.cross / d.total)} ударов по диагонали — это предсказуемо. Чаще играйте по линии и в центр между соперниками.`);
   if (d.total >= 10 && d.cnt.center / d.total < 0.1) add('bad', 15, `В центр между соперниками только ${fmtP(d.cnt.center / d.total)} ударов. Мяч в центр вызывает путаницу и оставляет сопернику меньше углов.`);
-  const oh = T.types.filter((r) => ['smash', 'bajada'].includes(r.type));
+  const oh = T.types.filter((r) => SMASH_TYPES.includes(r.type));
   const ohN = oh.reduce((a, r) => a + r.n, 0), ohE = oh.reduce((a, r) => a + r.errors, 0);
-  if (ohN >= 3 && ohE / ohN > 0.3) add('bad', 30 + ohE * 5, `Смэш/бахада: ${ohE} ошибок из ${ohN}. Если мяч неудобный, играйте бандеху или вибору — сохраняйте сетку, а не рискуйте.`);
+  if (ohN >= 3 && ohE / ohN > 0.3) add('bad', 30 + ohE * 5, `Смэши, ганча, руло и бахада: ${ohE} ${plural(ohE, ['ошибка', 'ошибки', 'ошибок'])} из ${ohN}. Если мяч неудобный, играйте бандеху или вибору — сохраняйте сетку, а не рискуйте.`);
   if (T.ueRate != null && T.ue >= 3 && T.ueRate > 0.15) add('bad', T.ueRate * 120, `Невынужденные ошибки: ${T.ue} — это ${fmtP(T.ueRate)} всех розыгрышей. Держите мяч в игре: в паделе соперник ошибётся раньше.`);
   const strong = T.types.filter((r) => r.n >= 4 && r.avgQ != null && r.avgQ >= 65).sort((a, b) => b.avgQ - a.avgQ)[0];
   if (strong) add('good', 10, `Сильная сторона — ${SHOT_LABEL[strong.type].toLowerCase()}: качество ${Math.round(strong.avgQ)} из 100 на ${strong.n} ${plural(strong.n, ['ударе', 'ударах', 'ударах'])}. Опирайтесь на этот удар.`);

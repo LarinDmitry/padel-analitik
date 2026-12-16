@@ -1,10 +1,9 @@
 // Клиент локального API (FastAPI). Пути API абсолютные (/api/...), ассеты — относительные.
 
-export let MODE = 'viewer'; // 'local' | 'viewer'
 export let HEALTH = null;
 
-/** определить режим: есть ли локальный сервер */
-export async function detectMode() {
+/** доступен ли локальный сервер анализа (GET /api/health → {ok:true}) */
+export async function detectServer() {
   try {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 2500);
@@ -12,11 +11,10 @@ export async function detectMode() {
     clearTimeout(timer);
     if (r.ok && (r.headers.get('content-type') || '').includes('json')) {
       const j = await r.json();
-      if (j && j.ok) { MODE = 'local'; HEALTH = j; return MODE; }
+      if (j && j.ok) { HEALTH = j; return true; }
     }
-  } catch { /* сервера нет — режим просмотра */ }
-  MODE = 'viewer';
-  return MODE;
+  } catch { /* сервер не запущен */ }
+  return false;
 }
 
 async function req(method, path, body) {
@@ -49,6 +47,9 @@ export const api = {
   resume: (id) => req('POST', `/api/videos/${enc(id)}/resume`),
   result: (id) => req('GET', `/api/videos/${enc(id)}/result`),
   putEdits: (id, edits) => req('PUT', `/api/videos/${enc(id)}/edits`, edits),
+  /** обучение классификатора типов ударов на правках: {labeled:{hits,videos,types}, model, status, error} */
+  training: () => req('GET', '/api/training'),
+  trainStart: () => req('POST', '/api/training/train'),
   frameUrl: (id, t) => `/api/videos/${enc(id)}/frame?t=${Number(t).toFixed(2)}`,
   videoUrl: (id) => `/api/videos/${enc(id)}/video`,
 

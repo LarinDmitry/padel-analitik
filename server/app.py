@@ -72,8 +72,19 @@ def _worker():
 
             d = DATA / vid
             ev = _stop.setdefault(vid, threading.Event())
+            old_res = old_ed = None
+            if (d / "edits.json").exists() and (d / "result.json").exists():
+                # правки не теряем: архив (для обучения) + перенос на новый результат по времени
+                old_res = json.loads((d / "result.json").read_text(encoding="utf-8"))
+                old_ed = json.loads((d / "edits.json").read_text(encoding="utf-8"))
+                arch = d / "labels" / time.strftime("%Y%m%d-%H%M%S")
+                arch.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(d / "result.json", arch / "result.json")
+                shutil.copy2(d / "edits.json", arch / "edits.json")
             res = analyze(_source(vid), d, settings, prog, should_stop=ev.is_set)
-            (d / "edits.json").unlink(missing_ok=True)
+            if old_ed is not None:
+                carried = carry_edits(old_res, old_ed, res)
+                (d / "edits.json").write_text(json.dumps(carried, ensure_ascii=False), encoding="utf-8")
             part = res.get("partial")
             stage = f"Остановлено: разобрано {part['analyzed_sec'] / 60:.1f} мин" if part else "Готово"
             _set_status(vid, status="done", stage=stage, progress=1.0, eta_sec=0)
@@ -83,6 +94,43 @@ def _worker():
         finally:
             _stop.pop(vid, None)
             _jobs.task_done()
+
+
+def carry_edits(old: dict, ed: dict, new: dict) -> dict:
+    """Перенос правок на новый результат: розыгрыши — по наибольшему пересечению по времени,
+    удары — ближайший по времени (≤ 0.3 с, тот же игрок предпочтительнее); добавленные — как есть."""
+    out = {"rallies": {}, "hits": {}, "added_hits": list(ed.get("added_hits") or [])}
+    orl, nrl = old.get("rallies", []), new.get("rallies", [])
+    for k, e in (ed.get("rallies") or {}).items():
+        i = int(k)
+        if i >= len(orl):
+            continue
+        a0, a1 = orl[i]["start"], orl[i]["end"]
+        best, bo = None, 0.0
+        for j, r in enumerate(nrl):
+            ov = min(a1, r["end"]) - max(a0, r["start"])
+            if ov > bo:
+                best, bo = j, ov
+        if best is not None and str(best) not in out["rallies"]:
+            out["rallies"][str(best)] = e
+    oh = {h["id"]: h for h in old.get("hits", [])}
+    used = set()
+    for k, e in (ed.get("hits") or {}).items():
+        h = oh.get(int(k))
+        if h is None:
+            continue
+        cands = [n for n in new.get("hits", []) if abs(n["t"] - h["t"]) <= 0.3 and n["id"] not in used]
+        if not cands:
+            if not e.get("deleted") and (e.get("type") or e.get("ok")):
+                # удар пропал в новом анализе — сохраняем как добавленный вручную
+                out["added_hits"].append({"uid": f"c{h['id']}", "t": e.get("t", h["t"]),
+                                          "player": e.get("player", h["player"]), "type": e.get("type", h["type"]),
+                                          "zone": e.get("zone", h.get("zone")), "to": e.get("to")})
+            continue
+        n = min(cands, key=lambda c: (c["player"] != h["player"], abs(c["t"] - h["t"])))
+        used.add(n["id"])
+        out["hits"][str(n["id"])] = e
+    return out
 
 
 threading.Thread(target=_worker, daemon=True).start()

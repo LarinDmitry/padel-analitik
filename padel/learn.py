@@ -118,8 +118,26 @@ def _unpack(a: np.ndarray) -> list[Det]:
             for r in a]
 
 
+def _label_sources(vdir: Path) -> list[Path]:
+    """Текущие правки видео и архивные (сохраняются при повторном анализе в labels/<время>/)."""
+    src = [vdir]
+    if (vdir / "labels").exists():
+        src += sorted(p for p in (vdir / "labels").iterdir() if p.is_dir())
+    return src
+
+
 def labeled_hits(vdir: Path) -> list[dict]:
-    """Проверенные пользователем удары видео: [{t, player, type, auto_type, hit (авто-запись или None)}]."""
+    """Проверенные удары видео по всем источникам; одинаковые (t ± 0.2 с, тот же игрок) — один раз, новее важнее."""
+    out: list[dict] = []
+    for src in _label_sources(vdir):
+        for lab in _labeled_hits_src(src):
+            if not any(abs(o["t"] - lab["t"]) < 0.2 and o["player"] == lab["player"] for o in out):
+                lab["src"] = src
+                out.append(lab)
+    return out
+
+
+def _labeled_hits_src(vdir: Path) -> list[dict]:
     rp, ep = vdir / "result.json", vdir / "edits.json"
     if not rp.exists() or not ep.exists():
         return []
@@ -145,14 +163,24 @@ def labeled_hits(vdir: Path) -> list[dict]:
 
 
 def video_samples(vdir: Path) -> tuple[list[np.ndarray], list[str]]:
-    labs = labeled_hits(vdir)
     pp = vdir / "poses.pkl"
-    if not labs or not pp.exists():
+    if not pp.exists():
         return [], []
-    res = json.loads((vdir / "result.json").read_text(encoding="utf-8"))
+    X, y = [], []
     with open(pp, "rb") as fh:
         raw = pickle.load(fh)
     frames_dets = [_unpack(a) for a in raw["persons"]]
+    for src in _label_sources(vdir):
+        labs = [lab for lab in labeled_hits(vdir) if lab["src"] == src]
+        if labs:
+            xs, ys = _samples(src, labs, frames_dets)
+            X += xs
+            y += ys
+    return X, y
+
+
+def _samples(src: Path, labs: list[dict], frames_dets: list[list[Det]]) -> tuple[list[np.ndarray], list[str]]:
+    res = json.loads((src / "result.json").read_text(encoding="utf-8"))
     fps = float(res["video"]["fps"])
     n = len(frames_dets)
     ball = np.array([[np.nan, np.nan] if p is None else p for p in res["ball"]["px"]], float)

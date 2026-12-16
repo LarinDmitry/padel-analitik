@@ -1,10 +1,10 @@
 // Библиотека видео (локальный режим) + загрузка
-import { h, clear, fmtTime, fmtBytes, toast } from './util.js';
+import { h, clear, fmtTime, fmtBytes, fmtPct, plural, toast } from './util.js';
 import { api } from './api.js';
-import { STATUS_LABEL } from './labels.js';
+import { STATUS_LABEL, SHOT_LABEL } from './labels.js';
 
-export function renderLibrary(root, { onOpenAnalysis }) {
-  let alive = true, timer = null, uploading = null;
+export function renderLibrary(root) {
+  let alive = true, timer = null, uploading = null, trainTimer = null;
   clear(root);
   const fileInp = h('input', { type: 'file', accept: 'video/*,.mp4,.mov,.mkv,.avi', hidden: true, onchange: () => { if (fileInp.files[0]) upload(fileInp.files[0]); fileInp.value = ''; } });
   const upBar = h('div', { style: { width: '0%' } });
@@ -21,10 +21,16 @@ export function renderLibrary(root, { onOpenAnalysis }) {
   drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
 
   const list = h('div.video-list');
+  const trainBody = h('div', h('span.muted', 'Загрузка…'));
+  const trainCard = h('div.card.train-card', { style: { marginTop: '18px' } },
+    h('h3', 'Обучение на ваших правках'),
+    h('div.muted.small', { style: { marginBottom: '8px' } },
+      'Исправленные и отмеченные «✓ верно» удары в отчётах становятся примерами для классификатора типов ударов. Чем больше проверенных ударов — тем точнее следующий анализ.'),
+    trainBody);
   root.append(
     h('div.lib-head', h('div.grow', h('h1', 'Мои видео'), h('div.muted', 'Анализ выполняется на этом компьютере — бесплатно и без отправки видео в интернет.')),
-      h('button.btn', { onclick: onOpenAnalysis }, 'Открыть файл анализа…'), h('a.btn', { href: '#/demo' }, 'Демо-отчёт')),
-    drop, fileInp, warn, upBox, list);
+    ),
+    drop, fileInp, warn, upBox, list, trainCard);
 
   async function checkDuration(file) {
     return new Promise((resolve) => {
@@ -99,6 +105,49 @@ export function renderLibrary(root, { onOpenAnalysis }) {
     if (!confirm(`Удалить «${v.name}» и результаты анализа?`)) return;
     try { await api.remove(v.id); toast('Удалено'); refresh(); } catch (e) { toast(`Не удалось удалить: ${e.message}`, 4000); }
   }
+  // ---------- обучение ----------
+  const MIN_TRAIN = 30;
+  async function refreshTraining() {
+    clearTimeout(trainTimer);
+    if (!alive) return;
+    let tr;
+    try { tr = await api.training(); } catch (e) {
+      if (!alive) return;
+      clear(trainBody).appendChild(h('div.muted', e.status === 404 ? 'Сервер этой версии ещё не умеет обучаться — обновите программу.' : `Не удалось получить состояние обучения: ${e.message}`));
+      return;
+    }
+    if (!alive) return;
+    const L = tr.labeled || {}, M = tr.model;
+    const n = L.hits || 0, nv = L.videos || 0;
+    const running = tr.status === 'running';
+    let modelTxt = 'модель не обучена';
+    if (M) {
+      const d = M.trained_at ? new Date(M.trained_at) : null;
+      const dd = d && !isNaN(d) ? `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}` : '';
+      modelTxt = `модель обучена${dd ? ` ${dd}` : ''}${M.accuracy != null ? `, точность ~${fmtPct(M.accuracy > 1 ? M.accuracy / 100 : M.accuracy)}` : ''}${M.n ? ` на ${M.n} ${plural(M.n, ['примере', 'примерах', 'примерах'])}` : ''}`;
+    }
+    const btn = h('button.btn.primary', {
+      disabled: running || n < MIN_TRAIN,
+      onclick: async () => {
+        btn.disabled = true;
+        try { await api.trainStart(); toast('Обучение запущено'); } catch (e) { toast(`Не удалось запустить обучение: ${e.message}`, 5000); }
+        refreshTraining();
+      },
+    }, running ? 'Обучается…' : 'Дообучить');
+    const types = Object.entries(L.types || {}).sort((a, b) => b[1] - a[1]);
+    clear(trainBody).append(
+      h('div.row', { style: { alignItems: 'center' } },
+        h('div.grow',
+          h('div', `Размечено ${n} ${plural(n, ['удар', 'удара', 'ударов'])} в ${nv} ${plural(nv, ['видео', 'видео', 'видео'])}`),
+          h('div.small.muted', modelTxt),
+          types.length ? h('div.small.muted', types.map(([t, c]) => `${SHOT_LABEL[t] || t}: ${c}`).join(' · ')) : ''),
+        btn),
+      n < MIN_TRAIN ? h('div.small.muted', { style: { marginTop: '6px' } }, `Нужно ≥ ${MIN_TRAIN} проверенных ударов — поправьте типы в отчётах.`) : '',
+      tr.status === 'error' ? h('div.error-box', { style: { marginTop: '8px' } }, `Ошибка обучения: ${tr.error || 'неизвестно'}`) : '');
+    if (running) trainTimer = setTimeout(refreshTraining, 3000);
+  }
+
   refresh();
-  return () => { alive = false; clearTimeout(timer); };
+  refreshTraining();
+  return () => { alive = false; clearTimeout(timer); clearTimeout(trainTimer); };
 }

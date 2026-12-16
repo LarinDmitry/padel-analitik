@@ -162,14 +162,15 @@ export function createPlayer(result, clock, { videoSrc, onAttachVideo, overlays 
     }
     // подпись удара в течение 1 с после удара
     let cur = null;
-    for (let i = hitsSorted.length - 1; i >= 0; i--) { const hh = hitsSorted[i]; if (hh.t <= t) { if (t - hh.t < 1) cur = hh; break; } }
+    const hl = overlays.hits || hitsSorted; // действующие удары с правками (из отчёта)
+    for (let i = hl.length - 1; i >= 0; i--) { const hh = hl[i]; if (hh.t <= t) { if (t - hh.t < 1) cur = hh; break; } }
     if (overlays.labels && cur) {
-      if (cur.id !== lastFlashId) {
+      if ((cur.key ?? cur.id) !== lastFlashId) {
         const who = names[cur.player] || 'Соперник';
         const typ = overlays.typeOf ? overlays.typeOf(cur) : cur.type;
-        flash.textContent = `${who}: ${SHOT_LABEL[typ] || typ}${cur.quality != null ? ` · ${cur.quality}` : ''}`;
+        flash.textContent = `${who}: ${SHOT_LABEL[typ] || typ}${cur.quality != null ? ` · ${cur.qualityApprox ? '≈' : ''}${cur.quality}` : ''}`;
         flash.style.borderLeft = `3px solid ${COLORS[cur.player] || COLORS.them}`;
-        lastFlashId = cur.id;
+        lastFlashId = cur.key ?? cur.id;
       }
       flash.hidden = false;
     } else { flash.hidden = true; lastFlashId = null; }

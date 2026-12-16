@@ -20,7 +20,7 @@ export function hbarChart(rows, { width = 420, barH = 16, gap = 8, labelW = 120,
     g.appendChild(svg('text', { x: labelW - 8, y: y + barH / 2 + 4, 'text-anchor': 'end', class: 'ink' }, r.label));
     g.appendChild(svg('rect', { x: labelW, y, width: plotW, height: barH, rx: 4, fill: 'rgba(255,255,255,0.04)' }));
     if (w > 0) g.appendChild(svg('rect', { x: labelW, y, width: w, height: barH, rx: 4, fill: r.color || color }));
-    g.appendChild(svg('text', { x: labelW + plotW + 6, y: y + barH / 2 + 4, class: 'ink num' }, valueFmt(r.value)));
+    g.appendChild(svg('text', { x: labelW + plotW + 6, y: y + barH / 2 + 4, class: 'ink num', style: r.valueColor ? `fill:${r.valueColor}` : null }, valueFmt(r.value)));
     el.appendChild(g);
   });
   return h('div.chart', el);
@@ -122,20 +122,27 @@ export function heatmapCourt(pos, { half = null, scale = 22 } = {}) {
   return wrap;
 }
 
-/** карта попаданий ударов: цвет — тип, форма — исход */
+/**
+ * Карта «куда летят удары»: цвет — тип, форма — исход; полые метки — оценка по месту приёма.
+ * points = [{x, y, type, outcome, inCourt, source, t, who?}]
+ */
 export function placementCourt(points, { scale = 22, half = null, onClick } = {}) {
   const c = courtSvg({ scale, half, pad: 24 });
   for (const p of points) {
     const x = c.sx(Math.max(-0.8, Math.min(10.8, p.x))), y = c.sy(Math.max(c.y0 - 0.9, Math.min(c.y1 + 0.9, p.y)));
     const col = shotColor(p.type);
-    const tip = `${SHOT_LABEL[p.type] || p.type} · ${OUTCOME_LABEL[p.outcome]}${p.inCourt === false ? ' · аут' : ''}\n${fmtT(p.t)}`;
+    const hollow = p.source === 'receiver';
+    const src = hollow ? '\n≈ оценка по месту приёма' : p.source === 'manual' ? '\nотмечено вручную' : '';
+    const tip = `${p.who ? `${p.who}: ` : ''}${SHOT_LABEL[p.type] || p.type} · ${OUTCOME_LABEL[p.outcome]}${p.inCourt === false ? ' · аут' : ''}\n${fmtT(p.t)}${src}`;
     const g = svg('g', { 'data-tip': tip, style: 'cursor:pointer', onclick: onClick ? () => onClick(p) : null });
     g.appendChild(svg('circle', { cx: x, cy: y, r: 9, fill: 'transparent' }));
     if (p.outcome === 'winner') {
-      g.appendChild(svg('path', { d: star(x, y, 7, 3), fill: col, stroke: '#181a1e', 'stroke-width': 1.5 }));
+      g.appendChild(svg('path', hollow ? { d: star(x, y, 7, 3), fill: '#181a1e', stroke: col, 'stroke-width': 1.6 } : { d: star(x, y, 7, 3), fill: col, stroke: '#181a1e', 'stroke-width': 1.5 }));
     } else if (p.outcome === 'error') {
       g.appendChild(svg('path', { d: `M${x - 5},${y - 5}L${x + 5},${y + 5}M${x - 5},${y + 5}L${x + 5},${y - 5}`, stroke: '#181a1e', 'stroke-width': 5, 'stroke-linecap': 'round' }));
-      g.appendChild(svg('path', { d: `M${x - 5},${y - 5}L${x + 5},${y + 5}M${x - 5},${y + 5}L${x + 5},${y - 5}`, stroke: col, 'stroke-width': 2.5, 'stroke-linecap': 'round' }));
+      g.appendChild(svg('path', { d: `M${x - 5},${y - 5}L${x + 5},${y + 5}M${x - 5},${y + 5}L${x + 5},${y - 5}`, stroke: col, 'stroke-width': 2.5, 'stroke-linecap': 'round', opacity: hollow ? 0.7 : 1 }));
+    } else if (hollow) {
+      g.appendChild(svg('circle', { cx: x, cy: y, r: 4.5, fill: '#181a1e', stroke: col, 'stroke-width': 2 }));
     } else {
       g.appendChild(svg('circle', { cx: x, cy: y, r: 4.5, fill: col, stroke: '#181a1e', 'stroke-width': 1.5 }));
     }
@@ -145,8 +152,35 @@ export function placementCourt(points, { scale = 22, half = null, onClick } = {}
   const legend = h('div.legend', { style: { marginTop: '6px' } },
     ...SHOT_GROUPS.filter((g) => used.has(g.color)).map((g) => h('span', h('i.swatch', { style: { background: g.color, borderRadius: '50%' } }), g.label)));
   const shapes = h('div.legend', { style: { marginTop: '4px' } },
-    h('span', '● в игре'), h('span', '★ виннер'), h('span', '✕ ошибка'));
+    h('span', '● в игре'), h('span', '★ виннер'), h('span', '✕ ошибка'),
+    points.some((p) => p.source === 'receiver') ? h('span', '○ ≈ оценка по месту приёма') : null);
   return h('div.chart', c.el, legend, shapes);
+}
+
+/**
+ * Парные столбцы (два игрока): rows = [{label, a, b, tipA?, tipB?}], значения 0..max
+ */
+export function pairedBarChart(rows, { colors, names = ['', ''], width = 420, barH = 9, gap = 10, labelW = 120, max = 100, valueColor = null } = {}) {
+  const valW = 40;
+  const plotW = width - labelW - valW;
+  const rowH = barH * 2 + 3;
+  const H = rows.length * (rowH + gap) + 2;
+  const el = svg('svg', { viewBox: `0 0 ${width} ${H}`, role: 'img' });
+  rows.forEach((r, i) => {
+    const y = 1 + i * (rowH + gap);
+    el.appendChild(svg('text', { x: labelW - 8, y: y + rowH / 2 + 4, 'text-anchor': 'end', class: 'ink' }, r.label));
+    [[r.a, 0, r.tipA], [r.b, 1, r.tipB]].forEach(([v, k, tip]) => {
+      const yy = y + k * (barH + 3);
+      const g = svg('g', { 'data-tip': tip || `${r.label} · ${names[k]}: ${v == null ? 'нет данных' : v}` });
+      g.appendChild(svg('rect', { x: labelW, y: yy, width: plotW, height: barH, rx: 3, fill: 'rgba(255,255,255,0.04)' }));
+      if (v != null && v > 0) g.appendChild(svg('rect', { x: labelW, y: yy, width: Math.max(3, (v / max) * plotW), height: barH, rx: 3, fill: colors[k] }));
+      g.appendChild(svg('text', { x: labelW + plotW + 6, y: yy + barH - 1, class: 'ink num', style: v != null && valueColor ? `fill:${valueColor(v)}` : null, 'font-size': 11 }, v == null ? '—' : String(v)));
+      el.appendChild(g);
+    });
+  });
+  const legend = h('div.legend', { style: { marginTop: '4px' } },
+    ...names.map((n, k) => h('span', h('i.swatch', { style: { background: colors[k], borderRadius: '50%' } }), n)));
+  return h('div.chart', el, legend);
 }
 
 function star(cx, cy, R, r) {
