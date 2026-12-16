@@ -256,6 +256,108 @@ def find_seed(frames_dets: list[list[Det]], fps: float, seed: dict) -> tuple[int
     return None
 
 
+def normalize_players(settings: dict) -> list[dict]:
+    """settings.players (1–2 игрока) или старый формат target/hand/player_name -> [p1, p2]."""
+    raw = settings.get("players")
+    if not raw:
+        raw = [{**(settings.get("target") or {}), "name": settings.get("player_name") or "Игрок",
+                "hand": settings.get("hand", "right")}]
+    out = []
+    for i, p in enumerate(raw[:2]):
+        out.append({"key": f"p{i + 1}", "name": (p.get("name") or f"Игрок {i + 1}").strip(),
+                    "hand": "left" if p.get("hand") == "left" else "right", "selected": True,
+                    "seed": {k: p.get(k) for k in ("t", "point", "quadrant")}})
+    if len(out) == 1:
+        out.append({"key": "p2", "name": "Партнёр", "hand": "right", "selected": False, "seed": None})
+    return out
+
+
+def _closer_next(known: list, f: int, n: int) -> bool:
+    """Следующее известное значение ближе по времени, чем предыдущее?"""
+    a = next((k for k in range(f, -1, -1) if known[k] is not None), None)
+    b = next((k for k in range(f, n) if known[k] is not None), None)
+    if a is None:
+        return True
+    if b is None:
+        return False
+    return (b - f) < (f - a)
+
+
+def identify_pair(frames_dets: list[list[Det]], fps: float, pl: list[dict]) -> list[FramePlayers]:
+    """Опознаём игроков пары по всему видео.
+
+    1) первый — по одежде (identify_target);
+    2) второй — по одежде среди остальных детекций, только на той же стороне сетки, что и первый
+       (напарники всегда на одной стороне);
+    3) пропуски заполняем по непрерывности движения на стороне пары (вперёд и назад по времени).
+    """
+    n = len(frames_dets)
+    seed1 = find_seed(frames_dets, fps, pl[0]["seed"])
+    if seed1 is None:
+        raise ValueError(f"Не нашёл игрока «{pl[0]['name']}» на корте: проверьте калибровку и выбор игрока")
+    p1 = identify_target(frames_dets, fps, *seed1)
+
+    # сторона пары по первому игроку; пропуски — ближайшим известным значением
+    known = [frames_dets[f][p1[f]].pos[1] >= NET_Y if p1[f] >= 0 else None for f in range(n)]
+    sides: list[bool | None] = list(known)
+    last = None
+    for f in range(n):
+        last = known[f] if known[f] is not None else last
+        sides[f] = last
+    nxt = None
+    for f in range(n - 1, -1, -1):
+        nxt = known[f] if known[f] is not None else nxt
+        if known[f] is None and (sides[f] is None or (nxt is not None and _closer_next(known, f, n))):
+            sides[f] = nxt
+
+    p2 = [-1] * n
+    if pl[1]["selected"]:
+        # второго ищем только на стороне пары и не среди детекций первого
+        maps = [[j for j, d in enumerate(ds) if j != p1[f] and (sides[f] is None or (d.pos[1] >= NET_Y) == sides[f])]
+                for f, ds in enumerate(frames_dets)]
+        rest = [[frames_dets[f][j] for j in maps[f]] for f in range(n)]
+        seed2 = find_seed(rest, fps, pl[1]["seed"])
+        if seed2 is None:
+            raise ValueError(f"Не нашёл игрока «{pl[1]['name']}» на корте: проверьте выбор игрока")
+        r2 = identify_target(rest, fps, *seed2)
+        p2 = [maps[f][j] if j >= 0 else -1 for f, j in enumerate(r2)]
+
+    # заполнение пропусков по непрерывности
+    roles = {"p1": p1, "p2": p2}
+    for order in (range(n), range(n - 1, -1, -1)):
+        lastpos: dict[str, tuple[np.ndarray, int]] = {}
+        for f in order:
+            ds = frames_dets[f]
+            for key, arr in roles.items():
+                if arr[f] >= 0:
+                    lastpos[key] = (ds[arr[f]].pos, f)
+            for key, arr in roles.items():
+                if arr[f] >= 0 or key not in lastpos or sides[f] is None:
+                    continue
+                taken = {p1[f], p2[f]}
+                pos, f0 = lastpos[key]
+                gate = 1.0 + 7.0 * abs(f - f0) / fps
+                best, bd = -1, gate
+                for j, d in enumerate(ds):
+                    if j in taken or (d.pos[1] >= NET_Y) != sides[f]:
+                        continue
+                    dd = float(np.hypot(*(d.pos - pos)))
+                    if dd < bd:
+                        best, bd = j, dd
+                if best >= 0:
+                    arr[f] = best
+                    lastpos[key] = (ds[best].pos, f)
+    # партнёр не выбран: второй на стороне пары — это он
+    if not pl[1]["selected"]:
+        for f in range(n):
+            if p2[f] < 0 and sides[f] is not None:
+                for j, d in enumerate(frames_dets[f]):
+                    if j != p1[f] and (d.pos[1] >= NET_Y) == sides[f]:
+                        p2[f] = j
+                        break
+    return [FramePlayers(frames_dets[f], p1[f], p2[f], sides[f]) for f in range(n)]
+
+
 # ---------------------------------------------------------------- главный вход
 def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, device: str = "cuda",
             should_stop: Callable[[], bool] | None = None) -> dict:
@@ -276,11 +378,8 @@ def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, devi
         for d, hgram in zip(dets, hs):
             d.hist = hgram
         frames_dets.append(_court_filter(dets, court, H))
-    seed = find_seed(frames_dets, fps, settings.get("target", {}))
-    if seed is None:
-        raise ValueError("Не нашёл выбранного игрока на корте: проверьте калибровку и выбор игрока")
-    tgt = identify_target(frames_dets, fps, *seed)
-    players = [FramePlayers(d, t) for d, t in zip(frames_dets, tgt)]
+    pl = normalize_players(settings)
+    players = identify_pair(frames_dets, fps, pl)
 
     progress("Мяч, удары и розыгрыши", 0.92, None)
     ball = clean_ball(raw["ball"], fps, W)
@@ -290,11 +389,11 @@ def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, devi
     hits = [h for h in hits if "rally" in h.info]
     for i, h in enumerate(hits):
         h.id = i
-    classify_hits(hits, bounces, ball, players, court, fps, H, settings.get("hand", "right"))
+    classify_hits(hits, bounces, ball, players, court, fps, H, {p["key"]: p["hand"] for p in pl})
     score_quality(hits, rallies)
 
     progress("Сборка отчёта", 0.97, None)
-    result = _assemble(meta, settings, court, players, ball, hits, bounces, rallies, fps)
+    result = _assemble(meta, settings, pl, court, players, ball, hits, bounces, rallies, fps)
     if raw.get("partial_frames") is not None:
         pf = int(raw["partial_frames"])
         result["partial"] = {"analyzed_frames": pf, "analyzed_sec": round(pf / fps, 1)}
@@ -323,17 +422,21 @@ def _r(v, nd=2):
     return None if v is None else round(float(v), nd)
 
 
-def _assemble(meta, settings, court, players, ball, hits, bounces, rallies, fps) -> dict:
+def _assemble(meta, settings, pl, court, players, ball, hits, bounces, rallies, fps) -> dict:
     n = len(players)
-    box, pos = [], []
-    for fp in players:
-        if fp.target >= 0:
-            d = fp.dets[fp.target]
-            box.append([int(v) for v in d.box])
-            pos.append([_r(d.pos[0]), _r(d.pos[1])])
-        else:
-            box.append(None)
-            pos.append(None)
+    tracks = {}
+    for key in ("p1", "p2"):
+        box, pos = [], []
+        for fp in players:
+            i = fp.idx(key)
+            if i >= 0:
+                d = fp.dets[i]
+                box.append([int(v) for v in d.box])
+                pos.append([_r(d.pos[0]), _r(d.pos[1])])
+            else:
+                box.append(None)
+                pos.append(None)
+        tracks[key] = {"box": box, "pos": pos}
     step = max(1, int(round(fps / 6)))
     pframes = []
     for f in range(0, n, step):
@@ -365,15 +468,17 @@ def _assemble(meta, settings, court, players, ball, hits, bounces, rallies, fps)
     bounces_out = [{"frame": b.frame, "t": round(b.frame / fps, 2), "pos": [_r(b.pos[0]), _r(b.pos[1])],
                     "side": "far" if b.pos[1] >= NET_Y else "near", "in_court": bool(b.in_court), "kind": b.kind}
                    for b in bounces]
-    found = sum(1 for p in pos if p is not None)
+    found = sum(1 for p in tracks["p1"]["pos"] if p is not None)
     return {
         "version": 1,
         "video": {**meta, "name": settings.get("video_name", ""), "id": settings.get("video_id", "")},
-        "settings": {k: settings.get(k) for k in ("hand", "player_name", "calibration", "target")},
+        "settings": {"calibration": settings.get("calibration"),
+                     "players": [{k: p[k] for k in ("key", "name", "hand", "selected")} for p in pl]},
         "court": court.to_dict(),
-        "quality_info": {"target_found_share": round(found / max(n, 1), 3),
+        "quality_info": {"p1_found_share": round(found / max(n, 1), 3),
+                         "p2_found_share": round(sum(1 for p in tracks["p2"]["pos"] if p) / max(n, 1), 3),
                          "ball_found_share": round(sum(1 for b in bpx if b) / max(n, 1), 3)},
-        "target_track": {"box": box, "pos": pos},
+        "tracks": tracks,
         "players": {"step": step, "frames": pframes},
         "ball": {"px": bpx},
         "hits": hits_out,

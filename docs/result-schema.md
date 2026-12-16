@@ -20,9 +20,10 @@
 ```json
 {
   "calibration": {"points": {"near_service_left": [x, y], "net_left": [x, y], "...": [x, y]}},
-  "target": {"t": 12.5, "point": [x, y], "quadrant": "near_left"},
-  "hand": "right",
-  "player_name": "Дима"
+  "players": [
+    {"name": "Дима",   "hand": "right", "t": 12.5, "point": [x, y] | null, "quadrant": "near_left" | null},
+    {"name": "Никита", "hand": "left",  "t": 12.5, "point": [x, y] | null, "quadrant": "near_right" | null}
+  ]
 }
 ```
 - Координаты — пиксели **исходного** видео (width × height из метаданных).
@@ -33,7 +34,9 @@
   - `far_service_left` (0,16.95), `far_service_center` (5,16.95), `far_service_right` (10,16.95)
   - `far_left_corner` (0,20), `far_right_corner` (10,20)
   - «левый/правый» — с точки зрения камеры.
-- `target.point` — клик по игроку на кадре в момент `t` (точнее всего); если нет — `target.quadrant` (`near_left|near_right|far_left|far_right`).
+- `players` — 1 или 2 элемента: первый — игрок 1 (`p1`, обязателен), второй — партнёр (`p2`, необязателен; если не передан, бэкенд определяет партнёра по стороне корта).
+- `point` — клик по игроку на кадре в момент `t` (точнее всего); если нет — `quadrant` (`near_left|near_right|far_left|far_right`). Фронтенд передаёт и `quadrant`, вычисленный по клику (по гомографии без дисторсии), если пользователь не выбрал квадрат вручную.
+- Старые поля `target` / `hand` / `player_name` больше не отправляются.
 
 ## result.json
 
@@ -41,21 +44,27 @@
 {
   "version": 1,
   "video": {"id": "...", "name": "match.mp4", "fps": 30, "frames": 18000, "width": 1280, "height": 720, "duration": 600.0},
-  "settings": {"hand": "right", "player_name": "Дима", "calibration": {"points": {...}}, "target": {...}},
-  "court": {"H": [[...],[...],[...]]},      // гомография пиксели -> метры корта (3x3)
-  "target_track": {                          // по каждому кадру, длина = frames; null = игрок не найден
-    "box": [[x1,y1,x2,y2] | null, ...],       // пиксели, целые
-    "pos": [[x,y] | null, ...]                // метры корта, 2 знака
+  "settings": {
+    "calibration": {"points": {...}},
+    "players": [                             // p2 присутствует всегда
+      {"key": "p1", "name": "Дима", "hand": "right", "selected": true},
+      {"key": "p2", "name": "Никита", "hand": "left", "selected": true}   // selected:false — партнёр не выбран
+    ]                                                                     // (имя «Партнёр», определён по стороне корта, рука — правая)
+  },
+  "court": {"H": [[...],[...],[...]], "distortion": {...}},   // гомография пиксели -> метры корта (3x3)
+  "tracks": {                                // по каждому кадру, длина = frames; null = игрок не найден
+    "p1": {"box": [[x1,y1,x2,y2] | null, ...], "pos": [[x,y] | null, ...]},   // box — пиксели, pos — метры (2 знака)
+    "p2": {"box": [...], "pos": [...]}
   },
   "players": {                               // все игроки на корте, раз в `step` кадров (для мини-карты)
     "step": 5,
-    "frames": [[{"pos": [x,y], "role": "target"|"partner"|"opp"}, ...], ...]
+    "frames": [[{"pos": [x,y], "role": "p1"|"p2"|"opp"}, ...], ...]
   },
   "ball": {"px": [[x,y] | null, ...]},       // пиксели, по каждому кадру
   "hits": [{
     "id": 12, "frame": 4410, "t": 147.0,
-    "player": "target"|"partner"|"opp",
-    "team": "us"|"them",                     // "us" = команда выбранного игрока
+    "player": "p1"|"p2"|"opp",
+    "team": "us"|"them",                     // "us" = наша пара (p1 + p2)
     "pos": [x,y],                            // где стоял ударивший (метры)
     "zone": "net"|"mid"|"back",
     "type": "serve"|"forehand"|"backhand"|"volley_fh"|"volley_bh"|"lob"|"bandeja"|"vibora"|"smash"|"bajada"|"chiquita"|"other",
@@ -66,7 +75,7 @@
     "direction": "parallel"|"cross"|"center"|null,
     "depth_m": 7.2 | null,                    // расстояние отскока от сетки на стороне соперника
     "speed_kmh": 54 | null,                   // средняя скорость полёта до отскока (оценка)
-    "quality": 0..100 | null,                 // оценка удара (только для target, для остальных null)
+    "quality": 0..100 | null,                 // оценка удара (для p1 и p2; для соперников null)
     "quality_notes": ["глубоко", "быстро"],
     "outcome": "winner"|"error"|"in_play",
     "rally": 3,
@@ -90,4 +99,6 @@
 }
 ```
 
-Фронтенд считает всю итоговую статистику (проценты, тепловую карту, зоны, дистанцию, рейтинги, рекомендации) сам из этих данных с учётом `edits`: правка победителя розыгрыша или типа удара сразу пересчитывает отчёт.
+**Совместимость.** Старые файлы (с `target_track`, ролями `target`/`partner`, `settings.player_name`) фронтенд читает так: `tracks = {p1: target_track}`, `target → p1`, `partner → p2`, `settings.players` строится из `player_name`/`hand` (p2 — «Партнёр», `selected: false`). Если у игрока нет покадровой `pos`, она восстанавливается из `players.frames` (линейная интерполяция).
+
+Фронтенд считает всю итоговую статистику (проценты, тепловую карту, зоны, дистанцию, рейтинги, рекомендации) сам из этих данных с учётом `edits`: правка победителя розыгрыша или типа удара сразу пересчитывает отчёт. Общий блок пары (очки, подача/приём, кто закончил очко, синхронность) + отдельные секции p1 и p2 (удары, качество, зоны, тепловая карта, отскоки, профиль, советы) + сравнение.

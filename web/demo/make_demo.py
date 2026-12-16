@@ -1,7 +1,8 @@
 """Генератор синтетического demo-result.json для фронтенда (только stdlib).
 
 Запуск:  python web/demo/make_demo.py
-Данные следуют docs/result-schema.md: ~10 минут, 30 fps, 1280x720, ~25 розыгрышей.
+Данные следуют docs/result-schema.md: ~10 минут, 30 fps, 1280x720, ~25 розыгрышей,
+два игрока нашей пары (p1 «Дима», правша; p2 «Никита», левша).
 """
 import json
 import math
@@ -85,9 +86,11 @@ def to_px(x, y, h=0.0):
 
 
 # ---------- модель розыгрышей ----------
-ROLES = ["target", "partner", "opp_l", "opp_r"]
-TEAM = {"target": "us", "partner": "us", "opp_l": "them", "opp_r": "them"}
-BASE_X = {"target": 2.6, "partner": 7.4, "opp_l": 2.6, "opp_r": 7.4}
+ROLES = ["p1", "p2", "opp_l", "opp_r"]
+TEAM = {"p1": "us", "p2": "us", "opp_l": "them", "opp_r": "them"}
+BASE_X = {"p1": 2.6, "p2": 7.4, "opp_l": 2.6, "opp_r": 7.4}
+PLAYERS = [{"key": "p1", "name": "Дима", "hand": "right", "selected": True},
+           {"key": "p2", "name": "Никита", "hand": "left", "selected": True}]
 SPEED = {"serve": (60, 80), "forehand": (50, 78), "backhand": (45, 70), "volley_fh": (40, 65),
          "volley_bh": (38, 60), "lob": (30, 45), "bandeja": (52, 68), "vibora": (62, 85),
          "smash": (80, 110), "bajada": (60, 80), "chiquita": (25, 40), "other": (35, 55)}
@@ -124,7 +127,7 @@ while rally_id < 28 and t < DUR - 25:
     game = (rally_id - 1) // 5
     server_team = "us" if game % 2 == 0 else "them"
     if server_team == "us":
-        server = "target" if game % 4 == 0 else "partner"
+        server = "p1" if game % 4 == 0 else "p2"
     else:
         server = "opp_l" if game % 4 == 1 else "opp_r"
     side_flag = rally_id % 2  # подача справа/слева
@@ -163,7 +166,7 @@ while rally_id < 28 and t < DUR - 25:
                 typ = random.choice(["smash", "vibora", "bandeja", "bandeja"])
             else:
                 typ = "volley_fh" if (x[hitter] < 5) == (random.random() < 0.35) else "volley_bh"
-                if hitter == "target":
+                if hitter == "p1":
                     typ = random.choice(["volley_fh", "volley_bh", "volley_bh"])
         elif incoming_lob and hd < 7.5:
             typ = random.choice(["bandeja", "vibora", "bandeja"])
@@ -200,7 +203,7 @@ while rally_id < 28 and t < DUR - 25:
             depth_rng = {"lob": (6.5, 9.6), "chiquita": (1.5, 4.0), "volley_fh": (4.0, 8.5),
                          "volley_bh": (3.5, 8.0), "smash": (6.5, 9.5), "vibora": (6.0, 9.2),
                          "bandeja": (6.0, 9.3), "bajada": (5.5, 9.0)}.get(typ, (5.0, 9.4))
-            if hitter == "target" and typ == "lob":
+            if hitter == "p1" and typ == "lob":
                 depth_rng = (5.5, 9.2)  # свечи у «нашего» игрока коротковаты — для рекомендаций
             ld = random.uniform(*depth_rng)
         ly = ypos(opp_team, ld)
@@ -231,7 +234,7 @@ while rally_id < 28 and t < DUR - 25:
         cands = [q for q in ROLES if TEAM[q] == opp_team]
         nxt = min(cands, key=lambda q: abs(x[q] - lx) + random.uniform(0, 1.5))
         if i + 1 >= n_target - 1 and opp_team == "us" and random.random() < 0.65:
-            nxt = "target"  # чаще завершает розыгрыш наш игрок — больше данных для демо
+            nxt = "p1" if random.random() < 0.55 else "p2"  # чаще завершает розыгрыш наша пара — больше данных для демо
         volley_next = (not last) and d[nxt] < 4.2 and typ not in ("lob", "serve") and random.random() < 0.8
         if not is_error and not volley_next:
             bounce = {"frame": bframe, "pos": [round(lx, 2), round(ly, 2)], "in_court": in_court}
@@ -242,8 +245,8 @@ while rally_id < 28 and t < DUR - 25:
         zone = "net" if hitter_dist < 4 else ("mid" if hitter_dist <= 7 else "back")
         quality = None
         notes = []
-        if hitter == "target":
-            q = 55
+        if hitter in ("p1", "p2"):
+            q = 55 if hitter == "p1" else 60
             if depth_m is not None:
                 if typ in ("lob", "forehand", "backhand", "bandeja", "vibora", "smash", "bajada", "serve"):
                     q += (depth_m - 6.5) * 7
@@ -266,7 +269,7 @@ while rally_id < 28 and t < DUR - 25:
             quality = int(clamp(q + random.gauss(0, 6), 0, 100))
         hit = {
             "id": hit_id, "frame": frame, "t": round(frame / FPS, 2),
-            "player": hitter if hitter in ("target", "partner") else "opp",
+            "player": hitter if hitter in ("p1", "p2") else "opp",
             "team": team,
             "pos": [round(hx, 2), round(hy, 2)],
             "zone": zone, "type": typ,
@@ -278,7 +281,7 @@ while rally_id < 28 and t < DUR - 25:
             "depth_m": depth_m,
             "speed_kmh": int(spd) if random.random() > 0.08 else None,
             "quality": quality,
-            "quality_notes": notes if hitter == "target" else [],
+            "quality_notes": notes if hitter in ("p1", "p2") else [],
             "outcome": "error" if is_error else ("winner" if is_winner else "in_play"),
             "rally": rally_id,
             "conf": round(random.uniform(0.62, 0.98), 2),
@@ -391,33 +394,38 @@ def interp(role, f):
 
 
 # ---------- дорожка выбранного игрока ----------
-occl = set()
-for _ in range(14):
-    s = random.randint(0, N - 60)
-    for f in range(s, s + random.randint(8, 45)):
-        occl.add(f)
+def make_track(role, seed):
+    rnd = random.Random(seed)
+    occl = set()
+    for _ in range(14):
+        st = rnd.randint(0, N - 60)
+        for f in range(st, st + rnd.randint(8, 45)):
+            occl.add(f)
+    box, pos = [], []
+    for f in range(N):
+        if f in occl:
+            box.append(None); pos.append(None); continue
+        px_, py_ = interp(role, f)
+        u, v = to_px(px_, py_)
+        s = m_per_px_scale(px_, py_)
+        hgt = 1.8 * s
+        wdt = 0.55 * hgt
+        box.append([int(u - wdt / 2), int(v - hgt), int(u + wdt / 2), int(v + 4)])
+        pos.append([round(px_, 2), round(py_, 2)])
+    return {"box": box, "pos": pos}
 
-box, pos = [], []
-for f in range(N):
-    if f in occl:
-        box.append(None); pos.append(None); continue
-    px_, py_ = interp("target", f)
-    u, v = to_px(px_, py_)
-    s = m_per_px_scale(px_, py_)
-    hgt = 1.8 * s
-    wdt = 0.55 * hgt
-    box.append([int(u - wdt / 2), int(v - hgt), int(u + wdt / 2), int(v + 4)])
-    pos.append([round(px_, 2), round(py_, 2)])
+
+tracks = {"p1": make_track("p1", 11), "p2": make_track("p2", 23)}
 
 STEP = 5
 pframes = []
 for f in range(0, N, STEP):
     row = []
     for q in ROLES:
-        if q == "partner" and (f // 150) % 23 == 5:
+        if q == "p2" and (f // 150) % 23 == 5:
             continue
         px_, py_ = interp(q, f)
-        role = q if q in ("target", "partner") else "opp"
+        role = q if q in ("p1", "p2") else "opp"
         row.append({"pos": [round(px_, 2), round(py_, 2)], "role": role})
     pframes.append(row)
 
@@ -460,17 +468,20 @@ for r in rallies:
 calib = {name: [round(c, 1) for c in apply(M2P, *xy)] for name, xy in KEYPOINTS.items()
          if 0 <= apply(M2P, *xy)[0] <= W and 0 <= apply(M2P, *xy)[1] <= H}
 t0 = 12.0
-tp = box[int(t0 * FPS)] or box[int(t0 * FPS) + 50]
-settings_target = {"t": t0, "point": [(tp[0] + tp[2]) // 2, (tp[1] + tp[3]) // 2], "quadrant": "near_left"}
+for pl in PLAYERS:
+    bx = tracks[pl["key"]]["box"]
+    tp = bx[int(t0 * FPS)] or bx[int(t0 * FPS) + 50]
+    pl["t"] = t0
+    pl["point"] = [(tp[0] + tp[2]) // 2, (tp[1] + tp[3]) // 2]
+    pl["quadrant"] = "near_left" if pl["key"] == "p1" else "near_right"
 
 result = {
     "version": 1,
     "video": {"id": "demo", "name": "demo-match.mp4", "fps": FPS, "frames": N, "width": W,
               "height": H, "duration": DUR},
-    "settings": {"hand": "right", "player_name": "Дима", "calibration": {"points": calib},
-                 "target": settings_target},
+    "settings": {"calibration": {"points": calib}, "players": PLAYERS},
     "court": {"H": [[round(v, 8) for v in row] for row in P2M]},
-    "target_track": {"box": box, "pos": pos},
+    "tracks": tracks,
     "players": {"step": STEP, "frames": pframes},
     "ball": {"px": ball},
     "hits": hits,
@@ -481,5 +492,5 @@ result = {
 
 with open(OUT, "w", encoding="utf-8") as fh:
     json.dump(result, fh, ensure_ascii=False, separators=(",", ":"))
-print("rallies", len(rallies), "hits", len(hits), "target hits",
-      sum(1 for h in hits if h["player"] == "target"), "size KB", os.path.getsize(OUT) // 1024)
+print("rallies", len(rallies), "hits", len(hits), "p1 hits", sum(1 for h in hits if h["player"] == "p1"),
+      "p2 hits", sum(1 for h in hits if h["player"] == "p2"), "size KB", os.path.getsize(OUT) // 1024)

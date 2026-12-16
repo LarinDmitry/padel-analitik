@@ -90,18 +90,30 @@ def clean_ball(ball: np.ndarray, fps: float, frame_w: int, threshold: float = 0.
 
 
 # ---------------------------------------------------------------- структуры
+US_ROLES = ("p1", "p2")
+
+
 @dataclass
 class FramePlayers:
+    """Игроки на корте в кадре. p1/p2 — индексы опознанных игроков нашей пары (-1 — не найден),
+    us_far — на какой стороне сетки сейчас наша пара (None — неизвестно)."""
+
     dets: list[Det]
-    target: int = -1  # индекс выбранного игрока в dets
+    p1: int = -1
+    p2: int = -1
+    us_far: bool | None = None
+
+    def idx(self, role: str) -> int:
+        return self.p1 if role == "p1" else self.p2 if role == "p2" else -1
 
     def role(self, i: int) -> str:
-        if i == self.target:
-            return "target"
-        if self.target >= 0:
-            t = self.dets[self.target]
-            if (self.dets[i].pos[1] < NET_Y) == (t.pos[1] < NET_Y):
-                return "partner"
+        if i == self.p1:
+            return "p1"
+        if i == self.p2:
+            return "p2"
+        if self.us_far is not None and (self.dets[i].pos[1] >= NET_Y) == self.us_far:
+            # игрок нашей стороны без опознания: это тот, кого в кадре не нашли
+            return "p2" if self.p1 >= 0 else "p1"
         return "opp"
 
 
@@ -206,7 +218,7 @@ def detect_events(ball: np.ndarray, players: list[FramePlayers], court: Court, f
                 best, best_r, best_i = d, r, i
         if best is not None and best_r < 1.1:
             role = fp.role(best_i)
-            team = "us" if role in ("target", "partner") else "them"
+            team = "us" if role in US_ROLES else "them"
             hits.append(Hit(frame=t, det=best, role=role, team=team, strength=float(acc[t] / thr) / (0.3 + best_r)))
             continue
         # отскок: мяч летел вниз в кадре и пошёл вверх / резко замедлился вниз
@@ -287,7 +299,7 @@ def _swing_hits(ball, players, fps, existing: list[Hit]) -> list[Hit]:
             if best_r is None or best_r > 1.3:
                 continue
             role = fp.role(i)
-            out.append(Hit(frame=f, det=d, role=role, team="us" if role in ("target", "partner") else "them",
+            out.append(Hit(frame=f, det=d, role=role, team="us" if role in US_ROLES else "them",
                            strength=0.5 + sp * 2 - best_r * 0.3))
             taken.append(f)
     return out
@@ -326,7 +338,7 @@ def _junction_hits(ball, players, fps, existing: list[Hit]) -> list[Hit]:
                     if turn:
                         role = fp.role(bi)
                         out.append(Hit(frame=mid, det=best, role=role,
-                                       team="us" if role in ("target", "partner") else "them", strength=0.7 - br * 0.1))
+                                       team="us" if role in US_ROLES else "them", strength=0.7 - br * 0.1))
                         taken.append(mid)
             f = g + 1
         else:
@@ -456,7 +468,8 @@ def _body_side(d: Det, cx: float, cy: float) -> float:
 
 
 def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, players: list[FramePlayers],
-                  court: Court, fps: float, frame_h: int, hand: str):
+                  court: Court, fps: float, frame_h: int, hands: dict[str, str]):
+    """hands: {"p1": "right"|"left", "p2": ...} — ведущая рука игроков нашей пары."""
     floor_b = [b for b in bounces if b.kind == "floor"]
     wall_b = [b for b in bounces if b.kind == "wall"]
     for i, h in enumerate(hits):
@@ -475,7 +488,8 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
         bx, by = ball[h.frame] if np.isfinite(ball[h.frame, 0]) else (np.nan, np.nan)
         k = d.kpts
         H = max(d.box[3] - d.box[1], 10.0)
-        hand_i = (R_WR if hand == "right" else L_WR) if h.role == "target" else None
+        hand = hands.get(h.role)
+        hand_i = (R_WR if hand == "right" else L_WR) if hand else None
         if hand_i is None:  # у остальных ведущая рука неизвестна — берём ту, что выше
             hand_i = R_WR if k[R_WR, 1] <= k[L_WR, 1] else L_WR
         wx, wy, wc = k[hand_i]
@@ -486,12 +500,13 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
         overhead = (np.isfinite(by) and by < head_y) or (wc > 0.3 and wy < head_y)
         for g in range(max(0, h.frame - 3), min(len(players), h.frame + 3)):
             fp = players[g]
-            if h.role == "target" and fp.target >= 0:
-                kk = fp.dets[fp.target].kpts
+            j = fp.idx(h.role) if hand else -1
+            if j >= 0:
+                kk = fp.dets[j].kpts
                 if kk[hand_i, 2] > 0.3 and kk[NOSE, 2] > 0.3 and kk[hand_i, 1] < kk[NOSE, 1] - 0.05 * H:
                     overhead = True
         side_val = _body_side(d, cx, cy)
-        dominant_right = hand == "right" if h.role == "target" else True
+        dominant_right = hand != "left"
         is_fh = (side_val >= 0) == dominant_right
         side = "forehand" if is_fh else "backhand"
 
@@ -567,8 +582,9 @@ def _lateral_swing(players, h: Hit, hand_i: int, fps: float) -> bool:
     pts = []
     for g in range(max(0, h.frame - int(0.2 * fps)), min(len(players), h.frame + int(0.15 * fps))):
         fp = players[g]
-        if h.role == "target" and fp.target >= 0:
-            kk = fp.dets[fp.target].kpts
+        j = fp.idx(h.role) if h.role in US_ROLES else -1
+        if j >= 0:
+            kk = fp.dets[j].kpts
             if kk[hand_i, 2] > 0.3:
                 pts.append(kk[hand_i, :2])
     if len(pts) < 4:
@@ -580,7 +596,7 @@ def _lateral_swing(players, h: Hit, hand_i: int, fps: float) -> bool:
 
 # ---------------------------------------------------------------- качество удара
 def score_quality(hits: list[Hit], rallies: list[dict]):
-    """Оценка 0..100 для ударов выбранного игрока. Прозрачные правила, см. quality_notes."""
+    """Оценка 0..100 для ударов игроков нашей пары. Прозрачные правила, см. quality_notes."""
     for i, h in enumerate(hits):
         inf = h.info
         r = rallies[inf["rally"]] if inf.get("rally") is not None and inf["rally"] < len(rallies) else None
@@ -592,7 +608,7 @@ def score_quality(hits: list[Hit], rallies: list[dict]):
             elif r["winner"] is not None:
                 outcome = "error"
         inf["outcome"] = outcome
-        if h.role != "target":
+        if h.role not in US_ROLES:
             continue
         notes = []
         q = 50.0

@@ -71,7 +71,8 @@ export class Clock {
 export function createPlayer(result, clock, { videoSrc, onAttachVideo, overlays }) {
   const V = result.video;
   const fps = V.fps || 30;
-  const box = result.target_track?.box || [];
+  const plist = result.settings.players.map((p) => ({ ...p, box: result.tracks?.[p.key]?.box || [], color: COLORS[p.key] }));
+  const names = Object.fromEntries(plist.map((p) => [p.key, p.name]));
   const ball = result.ball?.px || [];
   const Hinv = result.court?.H ? inv3(result.court.H) : null; // метры -> пиксели (без учёта дисторсии)
   const root = h('div.player');
@@ -125,17 +126,19 @@ export function createPlayer(result, clock, { videoSrc, onAttachVideo, overlays 
       ctx.stroke();
     }
     if (overlays.player) {
-      const b = box[f];
-      if (b) {
+      ctx.font = '600 12px system-ui, sans-serif';
+      for (const pl of plist) {
+        const b = pl.box[f];
+        if (!b) continue;
         const [x1, y1] = P(b[0], b[1]), [x2, y2] = P(b[2], b[3]);
-        ctx.strokeStyle = COLORS.us; ctx.lineWidth = 2.5;
+        ctx.strokeStyle = pl.color; ctx.lineWidth = 2.5;
+        ctx.setLineDash(pl.selected ? [] : [6, 4]);
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-        ctx.fillStyle = COLORS.us;
-        const name = result.settings?.player_name || 'Игрок';
-        ctx.font = '600 12px system-ui, sans-serif';
-        const tw = ctx.measureText(name).width;
+        ctx.setLineDash([]);
+        const tw = ctx.measureText(pl.name).width;
+        ctx.fillStyle = pl.color;
         ctx.fillRect(x1 - 1.25, y1 - 18, tw + 10, 17);
-        ctx.fillStyle = '#fff'; ctx.fillText(name, x1 + 4, y1 - 5);
+        ctx.fillStyle = pl.key === 'p2' ? '#0e1013' : '#fff'; ctx.fillText(pl.name, x1 + 4, y1 - 5);
       }
     }
     if (overlays.ball) {
@@ -162,10 +165,10 @@ export function createPlayer(result, clock, { videoSrc, onAttachVideo, overlays 
     for (let i = hitsSorted.length - 1; i >= 0; i--) { const hh = hitsSorted[i]; if (hh.t <= t) { if (t - hh.t < 1) cur = hh; break; } }
     if (overlays.labels && cur) {
       if (cur.id !== lastFlashId) {
-        const who = cur.player === 'target' ? (result.settings?.player_name || 'Игрок') : cur.player === 'partner' ? 'Партнёр' : 'Соперник';
+        const who = names[cur.player] || 'Соперник';
         const typ = overlays.typeOf ? overlays.typeOf(cur) : cur.type;
         flash.textContent = `${who}: ${SHOT_LABEL[typ] || typ}${cur.quality != null ? ` · ${cur.quality}` : ''}`;
-        flash.style.borderLeft = `3px solid ${cur.team === 'us' ? COLORS.us : COLORS.them}`;
+        flash.style.borderLeft = `3px solid ${COLORS[cur.player] || COLORS.them}`;
         lastFlashId = cur.id;
       }
       flash.hidden = false;
@@ -183,7 +186,7 @@ export function createMinimap(result) {
   const pl = result.players || { step: 1, frames: [] };
   const step = pl.step || 1;
   const fps = result.video.fps || 30;
-  const tpos = result.target_track?.pos || [];
+  const plist = result.settings.players.map((p) => ({ ...p, pos: result.tracks?.[p.key]?.pos || [], color: COLORS[p.key] }));
   const bounces = (result.bounces || []).slice().sort((a, b) => a.frame - b.frame);
   function draw(t) {
     const ctx = canvas.getContext('2d');
@@ -191,15 +194,17 @@ export function createMinimap(result) {
     ctx.clearRect(0, 0, W, H);
     drawCourtCanvas(ctx, map);
     const f = Math.round(t * fps);
-    // след игрока (2 с)
-    ctx.strokeStyle = 'rgba(51,140,237,0.55)'; ctx.lineWidth = 1.5; ctx.beginPath();
-    let started = false;
-    for (let k = Math.max(0, f - 2 * fps); k <= f && k < tpos.length; k += 2) {
-      const p = tpos[k];
-      if (!p) { started = false; continue; }
-      if (!started) { ctx.moveTo(map.sx(p[0]), map.sy(p[1])); started = true; } else ctx.lineTo(map.sx(p[0]), map.sy(p[1]));
+    // след игроков пары (2 с)
+    for (const pl of plist) {
+      ctx.strokeStyle = pl.color; ctx.globalAlpha = 0.55; ctx.lineWidth = 1.5; ctx.beginPath();
+      let started = false;
+      for (let k = Math.max(0, f - 2 * fps); k <= f && k < pl.pos.length; k += 2) {
+        const p = pl.pos[k];
+        if (!p) { started = false; continue; }
+        if (!started) { ctx.moveTo(map.sx(p[0]), map.sy(p[1])); started = true; } else ctx.lineTo(map.sx(p[0]), map.sy(p[1]));
+      }
+      ctx.stroke(); ctx.globalAlpha = 1;
     }
-    ctx.stroke();
     // отскоки за последнюю секунду
     for (const b of bounces) {
       if (b.frame > f) break;
@@ -214,15 +219,15 @@ export function createMinimap(result) {
     for (const p of row) {
       if (!p.pos) continue;
       const x = map.sx(p.pos[0]), y = map.sy(p.pos[1]);
-      const r = p.role === 'target' ? 6 : 4.5;
-      ctx.fillStyle = p.role === 'target' ? COLORS.us : p.role === 'partner' ? COLORS.partner : COLORS.them;
-      ctx.strokeStyle = p.role === 'target' ? '#fff' : '#0e1013'; ctx.lineWidth = p.role === 'target' ? 2 : 1.5;
+      const ours = p.role === 'p1' || p.role === 'p2';
+      const r = ours ? 6 : 4.5;
+      ctx.fillStyle = COLORS[p.role] || COLORS.them;
+      ctx.strokeStyle = ours ? '#fff' : '#0e1013'; ctx.lineWidth = ours ? 2 : 1.5;
       ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
   }
   const legend = h('div.legend', { style: { marginTop: '6px' } },
-    h('span', h('i.swatch', { style: { background: COLORS.us, borderRadius: '50%' } }), result.settings?.player_name || 'Игрок'),
-    h('span', h('i.swatch', { style: { background: COLORS.partner, borderRadius: '50%' } }), 'Партнёр'),
+    ...plist.map((p) => h('span', h('i.swatch', { style: { background: p.color, borderRadius: '50%' } }), p.name)),
     h('span', h('i.swatch', { style: { background: COLORS.them, borderRadius: '50%' } }), 'Соперники'),
     h('span', h('i.swatch', { style: { background: COLORS.ball } }), 'Отскок'));
   return { el: h('div', canvas, legend), draw };
@@ -234,7 +239,7 @@ export function createMinimap(result) {
 export function createTimeline({ duration, onSeek }) {
   const root = h('div.timeline');
   const playhead = h('div.playhead');
-  let stats = null, width = 0, svgEl = null;
+  let stats = null, width = 0, svgEl = null, focus = 'both', names = {};
   const ROW_R = 4, RH = 18, ROW_H = 28, HH = 16, AX = 50, TOTAL = 64;
   function render() {
     width = root.clientWidth || 800;
@@ -261,12 +266,13 @@ export function createTimeline({ duration, onSeek }) {
       }
       for (const hh of stats.view.hits) {
         if (!hh.active) continue;
-        const isT = hh.player === 'target';
+        const ours = hh.player === 'p1' || hh.player === 'p2';
         const hx = x(hh.t);
-        if (isT) {
-          svgEl.appendChild(svg('rect', { x: hx - 1.5, y: ROW_H + 1, width: 3, height: HH - 2, rx: 1, fill: '#fff', 'data-tip': `${fmtTime(hh.t, true)} · ${SHOT_LABEL[hh.typeEff]}${hh.quality != null ? ` · качество ${hh.quality}` : ''}`, 'data-t': Math.max(0, hh.t - 1.5) }));
+        if (ours) {
+          const dim = focus !== 'both' && focus !== hh.player;
+          svgEl.appendChild(svg('rect', { x: hx - 1.5, y: ROW_H + 1, width: 3, height: HH - 2, rx: 1, fill: COLORS[hh.player], opacity: dim ? 0.25 : 1, 'data-tip': `${fmtTime(hh.t, true)} · ${names[hh.player] || ''}: ${SHOT_LABEL[hh.typeEff]}${hh.quality != null ? ` · качество ${hh.quality}` : ''}`, 'data-t': Math.max(0, hh.t - 1.5) }));
         } else {
-          svgEl.appendChild(svg('rect', { x: hx - 0.5, y: ROW_H + HH / 2 - 2, width: 1, height: 5, fill: hh.team === 'us' ? COLORS.partner : COLORS.them, opacity: 0.7 }));
+          svgEl.appendChild(svg('rect', { x: hx - 0.5, y: ROW_H + HH / 2 - 2, width: 1, height: 5, fill: COLORS.them, opacity: 0.7 }));
         }
       }
     }
@@ -290,7 +296,7 @@ export function createTimeline({ duration, onSeek }) {
   ro.observe(root);
   return {
     el: root,
-    update(s) { stats = s; render(); },
+    update(s, opts = {}) { stats = s; if (opts.focus) focus = opts.focus; if (opts.names) names = opts.names; render(); },
     tick(t) { playhead.style.left = `${(t / duration) * 100}%`; },
     destroy() { ro.disconnect(); },
   };

@@ -7,6 +7,7 @@ import { computeHomography, applyH, inv3, reprojError, nearlyCollinear } from '.
 // порядок, в котором удобнее ставить точки (ближние углы часто вне кадра)
 const ORDER = ['near_service_left', 'near_service_center', 'near_service_right', 'net_left', 'net_right',
   'far_service_left', 'far_service_center', 'far_service_right', 'far_left_corner', 'far_right_corner', 'near_left_corner', 'near_right_corner'];
+const PCOL = ['#338ced', '#9dc8f7']; // цвета игроков 1 и 2 (как в отчёте)
 const SHORT = {
   near_left_corner: 'БЛУ', near_right_corner: 'БПУ', near_service_left: 'БЛП', near_service_center: 'БЦП', near_service_right: 'БПП',
   net_left: 'СЛ', net_right: 'СП', far_service_left: 'ДЛП', far_service_center: 'ДЦП', far_service_right: 'ДПП', far_left_corner: 'ДЛУ', far_right_corner: 'ДПУ',
@@ -15,16 +16,17 @@ const SHORT = {
 export function renderSetup(root, { video }) {
   const W = video.width, H = video.height;
   const calibKey = `padel.calib.${W}x${H}`;
-  const prefs = storage.get('padel.player', {});
+  // имена и руки игроков запоминаем между сессиями
+  const old = storage.get('padel.player', null);
+  const prefs = storage.get('padel.players', old ? [{ name: old.name, hand: old.hand }] : []);
+  const mkPl = (i) => ({ name: prefs[i]?.name || '', hand: prefs[i]?.hand || 'right', point: null, t: null, quadrant: null, quadrantManual: false });
   const st = {
     t: Math.min(10, (video.duration || 20) / 2),
     points: {},           // id -> [x, y] в пикселях исходного видео
     sel: ORDER[0],
     step: 'calib',
-    target: null,         // {point, t}
-    quadrant: null, quadrantManual: false,
-    hand: prefs.hand || 'right',
-    name: prefs.name || '',
+    pl: [mkPl(0), mkPl(1)], // игрок 1 и партнёр: {name, hand, point, t, quadrant, quadrantManual}
+    pick: 0,              // кого отмечаем кликом по кадру
     lines: null,          // полилинии корта в пикселях (с сервера или из JS)
     calibInfo: null,      // {source, rms, error}
     drag: null,
@@ -51,7 +53,7 @@ export function renderSetup(root, { video }) {
 
   // ---- боковая панель ----
   const tabCalib = h('button', { onclick: () => setStep('calib') }, '1. Корт');
-  const tabPlayer = h('button', { onclick: () => setStep('player') }, '2. Игрок');
+  const tabPlayer = h('button', { onclick: () => setStep('player') }, '2. Игроки');
   const kpList = h('ul.kp-list');
   const mini = courtSvg({ scale: 9, pad: 8 });
   mini.el.style.width = '120px';
@@ -68,19 +70,40 @@ export function renderSetup(root, { video }) {
       prevCalib ? h('button.btn.small', { onclick: usePrev, 'data-tip': `Сохранена ${prevCalib.saved ? new Date(prevCalib.saved).toLocaleString('ru-RU') : ''} для ${W}×${H}` }, 'Использовать прошлую калибровку') : null,
       h('button.btn.small.ghost', { onclick: () => { st.points = {}; st.sel = ORDER[0]; pointsChanged(); } }, 'Очистить точки')));
 
-  const targetStatus = h('div.status-line');
-  const quadBtns = QUADRANTS.map((q) => h('button.btn', { onclick: () => { st.quadrant = q.id; st.quadrantManual = true; refreshPlayer(); } }, q.label));
-  const nameInp = h('input', { type: 'text', placeholder: 'Например, Дима', value: st.name, maxlength: 40, oninput: (e) => { st.name = e.target.value; } });
-  const handSeg = h('div.seg', { role: 'radiogroup', 'aria-label': 'Рабочая рука' },
-    h('button', { onclick: () => { st.hand = 'right'; refreshPlayer(); } }, 'Правша'),
-    h('button', { onclick: () => { st.hand = 'left'; refreshPlayer(); } }, 'Левша'));
+  const cards = [0, 1].map(buildCard);
   const playerPanel = h('div',
-    h('div.note', 'Найдите кадр, где хорошо видно вашего игрока, и кликните по нему. Или просто выберите квадрат, где он стоит в начале видео.'),
-    h('div', { style: { marginTop: '10px' } }, targetStatus),
-    h('h4', { style: { marginTop: '14px' } }, 'Квадрат (вид с камеры)'),
-    h('div.quad', ...quadBtns),
-    h('h4', { style: { marginTop: '14px' } }, 'Рабочая рука'), handSeg,
-    h('h4', { style: { marginTop: '14px' } }, 'Имя игрока'), nameInp);
+    h('div.note', 'Найдите кадр, где хорошо видно игроков. Выберите карточку и кликните по игроку на кадре — или укажите квадрат, где он стоит в начале видео. Партнёра можно не отмечать, но тогда его статистика будет менее точной.'),
+    h('div', { style: { marginTop: '12px' } }, ...cards.map((c) => c.el)));
+
+  function buildCard(i) {
+    const p = st.pl[i];
+    const status = h('div.status-line', { style: { margin: '6px 0' } });
+    const quadBtns = QUADRANTS.map((q) => h('button.btn.small', { onclick: (e) => { e.stopPropagation(); setQuadrant(i, q.id); } }, q.label));
+    const handSeg = h('div.seg', { role: 'radiogroup', 'aria-label': 'Рабочая рука' },
+      h('button', { onclick: (e) => { e.stopPropagation(); p.hand = 'right'; refreshPlayer(); } }, 'Правша'),
+      h('button', { onclick: (e) => { e.stopPropagation(); p.hand = 'left'; refreshPlayer(); } }, 'Левша'));
+    const nameInp = h('input', { type: 'text', placeholder: i ? 'Например, Никита' : 'Например, Дима', value: p.name, maxlength: 40,
+      'aria-label': i ? 'Имя партнёра' : 'Имя игрока', oninput: (e) => { p.name = e.target.value; draw(); } });
+    const pickBtn = h('button.btn.small', { onclick: (e) => { e.stopPropagation(); st.pick = i; setStep('player'); } }, 'Отметить на кадре');
+    const clearBtn = h('button.btn.small.ghost', { onclick: (e) => { e.stopPropagation(); p.point = null; p.t = null; p.quadrant = null; p.quadrantManual = false; refreshPlayer(); draw(); } }, i ? 'Не выбирать' : 'Сбросить');
+    const suggest = h('div.small', { style: { marginTop: '6px' } });
+    const el = h('div.player-card', { onclick: () => { st.pick = i; refreshPlayer(); draw(); } },
+      h('h4', h('i.swatch', { style: { background: PCOL[i], borderRadius: '50%' } }), i ? 'Игрок 2 — партнёр (необязательно)' : 'Игрок 1'),
+      nameInp,
+      h('div.row', { style: { marginTop: '8px' } }, handSeg, h('span.grow'), pickBtn, clearBtn),
+      status,
+      h('div.quad', ...quadBtns),
+      suggest);
+    return { el, status, quadBtns, handSeg, suggest };
+  }
+  function setQuadrant(i, q) {
+    const p = st.pl[i];
+    if (p.quadrant === q && p.quadrantManual) { p.quadrant = p.point ? deriveQuadrant(p.point) : null; p.quadrantManual = false; }
+    else { p.quadrant = q; p.quadrantManual = true; }
+    refreshPlayer();
+  }
+  const isSel = (p) => !!(p.point || p.quadrant);
+  const OTHER_HALF = { near_left: 'near_right', near_right: 'near_left', far_left: 'far_right', far_right: 'far_left' };
 
   const errBox = h('div.error-box', { hidden: true });
   const runBtn = h('button.btn.primary', { onclick: run, style: { width: '100%', justifyContent: 'center', padding: '10px' } }, 'Запустить анализ');
@@ -173,7 +196,7 @@ export function renderSetup(root, { video }) {
       st.lines = null;
       st.calibInfo = ids.length >= 4 ? { source: 'js', error: 'Точки на одной линии корта — добавьте точку с другой линии' } : null;
     }
-    if (st.target && !st.quadrantManual) st.quadrant = deriveQuadrant(st.target.point) || st.quadrant;
+    for (const p of st.pl) if (p.point && !p.quadrantManual) p.quadrant = deriveQuadrant(p.point) || p.quadrant;
     refreshCalib(); refreshPlayer(); draw();
   }
   function deriveQuadrant(pt) {
@@ -228,19 +251,27 @@ export function renderSetup(root, { video }) {
     tabPlayer.classList.toggle('on', st.step === 'player');
     calibPanel.hidden = st.step !== 'calib';
     playerPanel.hidden = st.step !== 'player';
-    QUADRANTS.forEach((q, i) => quadBtns[i].classList.toggle('on', st.quadrant === q.id));
-    handSeg.children[0].classList.toggle('on', st.hand === 'right');
-    handSeg.children[1].classList.toggle('on', st.hand === 'left');
-    handSeg.children[0].setAttribute('aria-checked', String(st.hand === 'right'));
-    handSeg.children[1].setAttribute('aria-checked', String(st.hand === 'left'));
-    targetStatus.className = 'status-line';
-    if (st.target) {
-      targetStatus.textContent = `Игрок отмечен на ${fmtTime(st.target.t, true)}${st.quadrant ? ` · ${QUAD_LABEL[st.quadrant].toLowerCase()} квадрат` : ''}`;
-      targetStatus.classList.add('ok');
-    } else if (st.quadrant) {
-      targetStatus.textContent = `Выбран квадрат: ${QUAD_LABEL[st.quadrant].toLowerCase()}`;
-      targetStatus.classList.add('ok');
-    } else { targetStatus.textContent = 'Игрок не выбран'; targetStatus.classList.add('bad'); }
+    st.pl.forEach((p, i) => {
+      const c = cards[i];
+      c.el.classList.toggle('active', st.pick === i);
+      QUADRANTS.forEach((q, k) => c.quadBtns[k].classList.toggle('on', p.quadrant === q.id));
+      c.handSeg.children[0].classList.toggle('on', p.hand === 'right');
+      c.handSeg.children[1].classList.toggle('on', p.hand === 'left');
+      c.handSeg.children[0].setAttribute('aria-checked', String(p.hand === 'right'));
+      c.handSeg.children[1].setAttribute('aria-checked', String(p.hand === 'left'));
+      c.status.className = 'status-line';
+      const quad = p.quadrant ? `${QUAD_LABEL[p.quadrant].toLowerCase()} квадрат` : '';
+      if (p.point) { c.status.textContent = `Отмечен на кадре ${fmtTime(p.t, true)}${quad ? ` · ${quad}` : ''}`; c.status.classList.add('ok'); }
+      else if (p.quadrant) { c.status.textContent = `Выбран ${quad}`; c.status.classList.add('ok'); }
+      else { c.status.textContent = i ? 'Не выбран — определим по стороне корта' : 'Не выбран'; c.status.classList.add(i ? 'muted' : 'bad'); }
+      clear(c.suggest);
+      const q1 = st.pl[0].quadrant;
+      if (i === 1 && !isSel(p) && q1) {
+        const sug = OTHER_HALF[q1];
+        c.suggest.append(h('span.muted', 'Скорее всего, партнёр стоит: '),
+          h('button.btn.small', { onclick: (e) => { e.stopPropagation(); setQuadrant(1, sug); } }, QUAD_LABEL[sug].toLowerCase()));
+      }
+    });
     refreshRun();
   }
   function setStep(s) { st.step = s; refreshPlayer(); draw(); }
@@ -249,13 +280,17 @@ export function renderSetup(root, { video }) {
     const ids = placedIds();
     if (ids.length < 4) return 'Отметьте минимум 4 точки корта';
     if (st.calibInfo && st.calibInfo.error) return st.calibInfo.error;
-    if (!st.target && !st.quadrant) return 'Отметьте игрока на кадре или выберите квадрат';
+    if (!isSel(st.pl[0])) return 'Отметьте игрока 1 на кадре или выберите его квадрат';
     return null;
   }
   function refreshRun() {
     const why = canRun();
     runBtn.disabled = !!why;
-    runHint.textContent = why || 'Анализ 10-минутного ролика на видеокарте обычно занимает несколько минут.';
+    const [a, b] = st.pl.map((p) => p.quadrant);
+    let warn = '';
+    if (a && b && a === b) warn = 'Оба игрока в одном квадрате — проверьте отметки. ';
+    else if (a && b && a.split('_')[0] !== b.split('_')[0]) warn = 'Игрок 2 на другой стороне сетки — это точно партнёр? ';
+    runHint.textContent = why || `${warn}Анализ 10-минутного ролика на видеокарте обычно занимает несколько минут.`;
   }
 
   // ---- отрисовка ----
@@ -289,15 +324,16 @@ export function renderSetup(root, { video }) {
       ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
       ctx.strokeText(SHORT[id], p[0] + r * 1.5, p[1] - r * 0.8); ctx.fillText(SHORT[id], p[0] + r * 1.5, p[1] - r * 0.8);
     }
-    if (st.target && Math.abs(st.target.t - st.t) < 0.05) {
-      const [x, y] = st.target.point;
-      ctx.strokeStyle = '#338ced'; ctx.lineWidth = lw * 1.5;
+    st.pl.forEach((p, i) => {
+      if (!p.point || Math.abs(p.t - st.t) > 0.05) return;
+      const [x, y] = p.point;
+      ctx.strokeStyle = PCOL[i]; ctx.lineWidth = lw * 1.5;
       ctx.beginPath(); ctx.arc(x, y, r * 2.4, 0, Math.PI * 2); ctx.stroke();
-      ctx.fillStyle = '#338ced'; ctx.beginPath(); ctx.arc(x, y, r * 0.6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = PCOL[i]; ctx.beginPath(); ctx.arc(x, y, r * 0.6, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
-      const nm = st.name || 'Игрок';
+      const nm = p.name.trim() || (i ? 'Игрок 2' : 'Игрок 1');
       ctx.strokeText(nm, x + r * 2.8, y); ctx.fillText(nm, x + r * 2.8, y);
-    }
+    });
   }
 
   // ---- мышь: постановка/перетаскивание точек, лупа ----
@@ -332,8 +368,11 @@ export function renderSetup(root, { video }) {
       pointsChanged();
       st._advanceTo = next || placed;
     } else {
-      st.target = { point: [Math.round(x), Math.round(y)], t: st.t };
-      if (!st.quadrantManual) st.quadrant = deriveQuadrant(st.target.point) || st.quadrant;
+      const p = st.pl[st.pick];
+      p.point = [Math.round(x), Math.round(y)]; p.t = st.t;
+      p.quadrantManual = false;
+      p.quadrant = deriveQuadrant(p.point) || p.quadrant;
+      if (st.pick === 0 && !isSel(st.pl[1])) st.pick = 1; // дальше — партнёр
       refreshPlayer(); draw();
     }
   });
@@ -388,12 +427,13 @@ export function renderSetup(root, { video }) {
     const points = Object.fromEntries(placedIds().map((id) => [id, st.points[id]]));
     const body = {
       calibration: { points },
-      target: { t: st.target ? st.target.t : st.t, point: st.target ? st.target.point : null, quadrant: st.quadrant || null },
-      hand: st.hand,
-      player_name: st.name.trim() || 'Игрок',
+      players: st.pl.filter((p, i) => i === 0 || isSel(p)).map((p, i) => ({
+        name: p.name.trim() || (i ? 'Партнёр' : 'Игрок'), hand: p.hand,
+        t: p.point ? p.t : st.t, point: p.point, quadrant: p.quadrant || null,
+      })),
     };
     storage.set(calibKey, { points, saved: Date.now() });
-    storage.set('padel.player', { name: st.name.trim(), hand: st.hand });
+    storage.set('padel.players', st.pl.map((p) => ({ name: p.name.trim(), hand: p.hand })));
     try {
       await api.analyze(video.id, body);
       location.hash = `#/progress/${encodeURIComponent(video.id)}`;

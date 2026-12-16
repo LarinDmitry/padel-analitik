@@ -4,7 +4,8 @@ from pathlib import Path
 
 def render(video, result_path, t0, t1, out, sheet_every=None):
     r = json.load(open(result_path, encoding="utf-8"))
-    fps = r["video"]["fps"]; bpx = r["ball"]["px"]; box = r["target_track"]["box"]
+    fps = r["video"]["fps"]; bpx = r["ball"]["px"]
+    tracks = r.get("tracks") or {"p1": r["target_track"]}
     hits = {h["frame"]: h for h in r["hits"]}; bounces = {b["frame"]: b for b in r["bounces"]}
     cap = cv2.VideoCapture(video); f0 = int(t0 * fps); cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
     W, H = r["video"]["width"], r["video"]["height"]
@@ -13,7 +14,11 @@ def render(video, result_path, t0, t1, out, sheet_every=None):
     for f in range(f0, int(t1 * fps)):
         ok, img = cap.read()
         if not ok: break
-        if box[f]: cv2.rectangle(img, tuple(box[f][:2]), tuple(box[f][2:]), (0, 255, 255), 2)
+        for key, col in (("p1", (0, 255, 255)), ("p2", (255, 200, 0))):
+            b = tracks.get(key, {}).get("box", [None] * (f + 1))[f]
+            if b:
+                cv2.rectangle(img, tuple(b[:2]), tuple(b[2:]), col, 2)
+                cv2.putText(img, key, (b[0], b[1] - 4), 0, 0.6, col, 2)
         for g in range(max(0, f - 6), f + 1):
             if bpx[g]: cv2.circle(img, tuple(bpx[g]), 4 if g == f else 2, (0, 0, 255), -1)
         for g in range(max(0, f - 10), f + 1):

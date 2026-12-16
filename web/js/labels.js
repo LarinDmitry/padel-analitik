@@ -28,13 +28,13 @@ export const ZONE_HINT = { net: '< 4 м от сетки', mid: '4–7 м от с
 export const DIR_LABEL = { parallel: 'По линии', center: 'В центр', cross: 'По диагонали' };
 export const OUTCOME_LABEL = { winner: 'Виннер', error: 'Ошибка', in_play: 'В игре' };
 export const TEAM_LABEL = { us: 'Мы', them: 'Они' };
-export const PLAYER_LABEL = { target: 'Игрок', partner: 'Партнёр', opp: 'Соперник' };
+export const PLAYER_LABEL = { p1: 'Игрок 1', p2: 'Игрок 2', opp: 'Соперник' };
 export const STATUS_LABEL = {
   idle: 'Не проанализировано', queued: 'В очереди', running: 'Анализ…', done: 'Готово', error: 'Ошибка',
 };
 
 export const COLORS = {
-  us: '#338ced', them: '#e76624', win: '#00a888', err: '#eb6263', partner: '#7fb6f2', opp: '#e76624', ball: '#f4e04d',
+  us: '#338ced', them: '#e76624', p1: '#338ced', p2: '#9dc8f7', win: '#00a888', err: '#eb6263', partner: '#7fb6f2', opp: '#e76624', ball: '#f4e04d',
   // последовательная шкала (синяя) для тепловой карты: от тёмного к светлому на тёмном фоне
   seq: ['#0f4a96', '#1757ac', '#1b64be', '#2370cd', '#257de0', '#338ced', '#519ced', '#6aabf1', '#84b9f3', '#9dc8f7', '#b6d5f8'],
   zones: { net: '#9dc8f7', mid: '#519ced', back: '#1b64be' },
