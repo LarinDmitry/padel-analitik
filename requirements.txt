@@ -1,0 +1,10 @@
+# PyTorch с CUDA ставится отдельно (см. README):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+ultralytics>=8.3
+opencv-python
+numpy
+scipy
+fastapi
+uvicorn[standard]
+python-multipart
+gdown

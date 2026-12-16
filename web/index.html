@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Padel Analitik — анализ игры в падел по видео</title>
+  <meta name="description" content="Бесплатный анализатор игры в падел: удары, зоны, очки и рекомендации по видео.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='2' width='20' height='28' rx='3' fill='%231f6fd1'/%3E%3Cpath d='M6 16h20M16 8v16M6 9h20M6 23h20' stroke='%23fff' stroke-width='1.5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">
+      <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><rect x="6" y="2" width="20" height="28" rx="3" fill="#1f6fd1"/><path d="M6 16h20M16 9v14M6 9h20M6 23h20" stroke="#fff" stroke-width="1.5"/></svg>
+      <span>Padel Analitik</span>
+    </a>
+    <nav class="topnav" id="topnav"></nav>
+    <span class="mode-badge" id="modeBadge" hidden></span>
+  </header>
+  <main id="app" tabindex="-1">
+    <div class="boot">Загрузка…</div>
+  </main>
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
