@@ -117,6 +117,40 @@ def health():
     return {"ok": True, "gpu": gpu}
 
 
+# ---------------------------------------------------------------- дообучение на правках (локально, CPU)
+_train = {"status": "idle", "error": None}
+
+
+@app.get("/api/training")
+def training_info():
+    from padel import learn
+
+    return {"labeled": learn.summary(DATA), "model": learn.model_info(), "min_samples": learn.MIN_SAMPLES,
+            **_train}
+
+
+@app.post("/api/training/train")
+def training_start():
+    from padel import learn
+
+    if _train["status"] == "running":
+        raise HTTPException(409, "Обучение уже идёт")
+    if learn.summary(DATA)["hits"] < learn.MIN_SAMPLES:
+        raise HTTPException(400, f"Нужно ≥ {learn.MIN_SAMPLES} проверенных ударов")
+
+    def job():
+        try:
+            learn.train(DATA)
+            _train.update(status="idle", error=None)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            _train.update(status="error", error=str(e))
+
+    _train.update(status="running", error=None)
+    threading.Thread(target=job, daemon=True).start()
+    return {"ok": True}
+
+
 @app.get("/api/videos")
 def list_videos():
     out = []

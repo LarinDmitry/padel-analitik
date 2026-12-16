@@ -391,6 +391,12 @@ def analyze(video: Path, workdir: Path, settings: dict, progress: Progress, devi
         h.id = i
     classify_hits(hits, bounces, ball, players, court, fps, H, {p["key"]: p["hand"] for p in pl})
     refine_smashes(hits, rallies, ball, court, fps, W)
+    try:  # модель, дообученная на правках пользователя (если есть)
+        from .learn import apply_model
+
+        apply_model(hits, players, ball, fps)
+    except Exception as e:  # noqa: BLE001 — модель не должна ломать анализ
+        print("user model skipped:", e)
     score_quality(hits, rallies, players, fps)
 
     progress("Сборка отчёта", 0.97, None)
@@ -452,7 +458,8 @@ def _assemble(meta, settings, pl, court, players, ball, hits, bounces, rallies, 
             "id": h.id, "frame": h.frame, "t": round(h.frame / fps, 2), "player": h.role, "team": h.team,
             "pos": [_r(h.det.pos[0]), _r(h.det.pos[1])], "zone": inf.get("zone"), "type": inf.get("type", "other"),
             "side": inf.get("side"), "after_wall": inf.get("after_wall", False), "is_return": inf.get("is_return", False),
-            "bounce": inf.get("bounce"), "landing": inf.get("landing"), "direction": inf.get("direction"), "depth_m": inf.get("depth_m"),
+            "bounce": inf.get("bounce"), "landing": inf.get("landing"),
+            "type_source": inf.get("type_source", "rules"), "direction": inf.get("direction"), "depth_m": inf.get("depth_m"),
             "speed_kmh": inf.get("speed_kmh"), "quality": inf.get("quality"), "quality_notes": inf.get("quality_notes", []),
             "outcome": inf.get("outcome", "in_play"), "rally": inf.get("rally"), "conf": round(min(1.0, h.strength / 3), 2),
         })

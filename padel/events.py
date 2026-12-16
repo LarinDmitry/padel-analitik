@@ -19,11 +19,11 @@ TYPE_LABELS = {
     "serve": "Подача", "forehand": "Форхенд", "backhand": "Бэкхенд", "volley_fh": "Воллей справа",
     "volley_bh": "Воллей слева", "lob": "Свеча", "bandeja": "Бандеха", "vibora": "Вибора",
     "smash": "Смэш (плоский)", "smash_x3": "Смэш по 3 (за заднюю стену)", "smash_x4": "Смэш по 4 (за боковую)",
-    "smash_kick": "Кик-смэш (рульо)", "bajada": "Бахада", "chiquita": "Чикита", "dejada": "Дропшот (дежада)",
+    "smash_kick": "Кик-смэш", "rulo": "Руло (рульо)", "gancho": "Ганча (ганчо)", "bajada": "Бахада", "chiquita": "Чикита", "dejada": "Дропшот (дежада)",
     "other": "Другое",
 }
-OVERHEAD_TYPES = ("bandeja", "vibora", "smash", "smash_x3", "smash_x4", "smash_kick", "bajada")
-SMASH_TYPES = ("smash", "smash_x3", "smash_x4", "smash_kick")
+OVERHEAD_TYPES = ("bandeja", "vibora", "gancho", "smash", "smash_x3", "smash_x4", "smash_kick", "rulo", "bajada")
+SMASH_TYPES = ("smash", "smash_x3", "smash_x4", "smash_kick", "rulo")
 
 
 # ---------------------------------------------------------------- мяч
@@ -569,7 +569,8 @@ def classify_hits(hits: list[Hit], bounces: list[Bounce], ball: np.ndarray, play
             elif (speed or 0) >= 75 or (np.isfinite(by) and _steep_down(ball, h.frame, fps, frame_h)):
                 t = "smash"
             elif _lateral_swing(players, h, hand_i, fps):
-                t = "vibora"
+                # крюк сбоку с мячом, уходящим вниз, — ганча; плоский резаный — вибора
+                t = "gancho" if (np.isfinite(by) and _steep_down(ball, h.frame, fps, frame_h * 0.7)) else "vibora"
             else:
                 t = "bandeja"
         elif lob:
@@ -618,6 +619,17 @@ def _lateral_swing(players, h: Hit, hand_i: int, fps: float) -> bool:
 
 
 # ---------------------------------------------------------------- смэш по 3 / по 4
+def _kick_after_bounce(seg: np.ndarray, ok: np.ndarray) -> bool:
+    """После отскока от пола мяч поднимается выше, чем был в начале падения, — «руло» (верхнее вращение)."""
+    ys = seg[ok, 1]
+    if len(ys) < 6:
+        return False
+    low = int(np.argmax(ys))  # самая нижняя точка в кадре ≈ отскок
+    if low < 2 or low > len(ys) - 3:
+        return False
+    fall = ys[low] - ys[0]
+    rise = ys[low] - ys[low:].min()
+    return fall > 0 and rise > 0.9 * fall
 def refine_smashes(hits: list[Hit], rallies: list[dict], ball: np.ndarray, court: Court, fps: float,
                    frame_w: int):
     """Победный смэш, после которого мяч ушёл из корта: вбок (по 4) или через заднюю стену (по 3).
@@ -642,6 +654,8 @@ def refine_smashes(hits: list[Hit], rallies: list[dict], ball: np.ndarray, court
         margin = 0.03 * frame_w
         if xs.max() > right + margin or xs.min() < left - margin:
             h.info["type"] = "smash_x4"
+        elif _kick_after_bounce(seg, ok):
+            h.info["type"] = "rulo"
         else:
             # мяч после отскока снова поднимается и уходит вверх из кадра / за стену
             low = int(np.argmax(ys))
@@ -743,7 +757,7 @@ def score_quality(hits: list[Hit], rallies: list[dict], players: list[FramePlaye
                 add(8, "соперник отбивал после стекла")
             if opp_attacked:
                 add(-10, "соперник атаковал в ответ")
-        elif t in ("bandeja", "vibora"):
+        elif t in ("bandeja", "vibora", "gancho"):
             if depth is not None:
                 if depth >= 7.5:
                     add(15, "в глубину, к стеклу")
@@ -754,7 +768,7 @@ def score_quality(hits: list[Hit], rallies: list[dict], players: list[FramePlaye
                 add(10, "удержал сетку")
             elif z == "back":
                 add(-8, "после удара откатился назад")
-            if t == "vibora" and speed is not None and speed >= 60:
+            if t in ("vibora", "gancho") and speed is not None and speed >= 60:
                 add(8, "резко")
             if pressure:
                 add(8, "соперник отбивал после стекла")
